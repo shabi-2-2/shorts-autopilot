@@ -54,3 +54,6 @@ outputs/
 rendered/
 work/
 .cache/
+
+# Source footage the local pipeline reads from (never commit user video)
+incoming/
