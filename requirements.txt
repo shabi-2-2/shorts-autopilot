@@ -1,0 +1,8 @@
+# Shorts Autopilot — Phase 0 runtime + test dependencies.
+# Pinned to the exact versions resolved during Phase 0 setup.
+# No API SDKs are installed yet (Gemini / Google arrive in later phases).
+
+fastapi==0.143.3
+uvicorn==0.54.0
+pytest==9.1.1
+httpx==0.28.1
