@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from app.config import DEFAULT_INCOMING_DIR
 from app.services.paths import (
     ALLOWED_VIDEO_EXTENSIONS,
     MediaNotFoundError,
@@ -83,3 +84,10 @@ def test_missing_incoming_dir_raises(tmp_path: Path) -> None:
 def test_extension_allowlist_is_reasonable() -> None:
     assert ".mp4" in ALLOWED_VIDEO_EXTENSIONS
     assert ".txt" not in ALLOWED_VIDEO_EXTENSIONS
+
+
+def test_traversal_rejected_against_project_default(monkeypatch) -> None:
+    """Path validation is unchanged with the new project-root default."""
+    monkeypatch.delenv("INCOMING_VIDEO_DIR", raising=False)
+    with pytest.raises(PathSecurityError):
+        resolve_incoming_video(DEFAULT_INCOMING_DIR, "../outside.mp4")

@@ -14,8 +14,18 @@ from pathlib import Path
 ENV_INCOMING_DIR = "INCOMING_VIDEO_DIR"
 ENV_DATA_DIR = "DATA_DIR"
 
-# Defaults are relative to the process working directory (the repo root).
-DEFAULT_INCOMING_DIR = "incoming"
+# Project root is derived from this file's location (the package directory is
+# ``<root>/app``), so path resolution never depends on the process working
+# directory. ``uvicorn`` may legitimately be started from anywhere.
+PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
+
+# Source videos are expected in ``<project root>/data/incoming``. This default
+# lives under ``data/`` (already git-ignored) and matches the project layout:
+# ``data/incoming``, ``data/output``, ``data/processing``.
+DEFAULT_INCOMING_DIR: Path = PROJECT_ROOT / "data" / "incoming"
+
+# Kept relative for backwards compatibility: artifacts follow the caller's
+# working directory unless DATA_DIR overrides it.
 DEFAULT_DATA_DIR = "data"
 
 

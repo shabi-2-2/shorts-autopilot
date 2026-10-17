@@ -136,8 +136,10 @@ app/            FastAPI application package
                   gemini_client, gemini_models
 scripts/        Manual diagnostics (Gemini)
 tests/          Pytest test suite
-incoming/       Source videos (git-ignored, you provide them)
-data/           Job artifacts (git-ignored, generated)
+data/incoming/  Source videos (git-ignored, you provide them)
+data/           Job artifacts: extracted audio, transcripts, plans, clips
+data/output/    Reserved for finished outputs across phases
+data/processing/ Reserved for work-in-progress across phases
 requirements.txt  Pinned dependencies
 .env.example    Placeholder environment variable names
 ```

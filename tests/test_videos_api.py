@@ -13,9 +13,9 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from app.config import ENV_DATA_DIR, ENV_INCOMING_DIR
+from app.config import ENV_DATA_DIR, ENV_INCOMING_DIR, PROJECT_ROOT
 from app.main import app
-from app.services.video_pipeline import JOB_STORE, JobStore, STATUS_SUCCEEDED
+from app.services.video_pipeline import JobStore, STATUS_SUCCEEDED
 
 
 @pytest.fixture()
@@ -104,3 +104,34 @@ def test_job_status_lookup(client: TestClient) -> None:
 def test_job_status_unknown_id(client: TestClient) -> None:
     response = client.get("/videos/jobs/does-not-exist")
     assert response.status_code == 404
+
+
+def test_preview_route_uses_project_data_incoming_by_default(
+    client: TestClient, monkeypatch
+) -> None:
+    """With no INCOMING_VIDEO_DIR override, the route consults <root>/data/incoming.
+
+    Read-only: it probes the real default directory but never creates or moves
+    anything there. The request deliberately targets a file that cannot exist,
+    so the job never runs regardless of what is in the directory.
+    """
+    import app.routers.videos as videos_module
+
+    # Drop the override that the `client` fixture installs.
+    monkeypatch.delenv(ENV_INCOMING_DIR, raising=False)
+
+    seen: dict = {}
+    real_resolve_paths = videos_module.resolve_paths
+
+    def spy():
+        paths = real_resolve_paths()
+        seen["incoming_dir"] = paths.incoming_dir
+        return paths
+
+    monkeypatch.setattr(videos_module, "resolve_paths", spy)
+
+    response = client.post("/videos/preview", json={"path": "not-there.mp4"})
+    assert response.status_code == 404
+
+    # The spy proves the route actually consulted the resolved config.
+    assert seen["incoming_dir"] == PROJECT_ROOT / "data" / "incoming"
