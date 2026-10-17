@@ -54,6 +54,30 @@ Copy `.env.example` to `.env` and fill in real values locally. `.env` is
 git-ignored and must never be committed. Placeholder keys in
 `.env.example` are not real credentials.
 
+## Gemini integration (Phase 1)
+
+The Gemini service lives in `app/services/`. It is free-tier only:
+
+- The configured `GEMINI_MODEL` must be on the verified free-tier allowlist in
+  `app/services/gemini_models.py`. Paid-only models (Gemini 4 Argon, all Pro
+  models, Omni, and image-generation models) are refused before any request.
+- There is no automatic fallback to another model and no retry of quota
+  failures. Quota errors stop and are reported to you.
+- No paid features (grounding, context caching, paid tools) are used.
+- Only short text prompts belong here. Do not send personal or sensitive
+  footage to Gemini in this phase.
+- The API key is read from the environment only and is never logged, printed,
+  or included in error messages.
+
+Diagnostic (makes at most one small text-only request):
+
+```bash
+.venv/bin/python scripts/test_gemini.py
+```
+
+Set `GEMINI_API_KEY` and `GEMINI_MODEL` in `.env` first. Output shows the
+selected model and the response text; the key is never displayed.
+
 ## Project layout
 
 ```
