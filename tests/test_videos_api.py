@@ -1,0 +1,106 @@
+"""API tests for POST /videos/preview and GET /videos/jobs/{id}.
+
+The background runner is patched so no transcription, Gemini call, or ffmpeg
+process is ever started. These tests only exercise HTTP validation and the
+job lifecycle surface.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import ENV_DATA_DIR, ENV_INCOMING_DIR
+from app.main import app
+from app.services.video_pipeline import JOB_STORE, JobStore, STATUS_SUCCEEDED
+
+
+@pytest.fixture()
+def client(monkeypatch, tmp_path: Path) -> TestClient:
+    incoming = tmp_path / "incoming"
+    incoming.mkdir()
+    (incoming / "clip.mp4").write_bytes(b"fake video")
+    (incoming / "notes.txt").write_text("not a video")
+
+    monkeypatch.setenv(ENV_INCOMING_DIR, str(incoming))
+    monkeypatch.setenv(ENV_DATA_DIR, str(tmp_path / "data"))
+
+    # Patch the background runner so nothing heavy executes.
+    import app.routers.videos as videos_module
+
+    fresh_store = JobStore()
+
+    def fake_run_job(job_id: str, **kwargs: Any):
+        # Simulate an immediate successful completion.
+        return fresh_store.update(job_id, status=STATUS_SUCCEEDED, stage="done")
+
+    monkeypatch.setattr(videos_module, "JOB_STORE", fresh_store)
+    monkeypatch.setattr(videos_module, "run_job", fake_run_job)
+
+    return TestClient(app)
+
+
+def test_health_still_works(client: TestClient) -> None:
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
+def test_preview_accepts_valid_file(client: TestClient) -> None:
+    response = client.post("/videos/preview", json={"path": "clip.mp4"})
+    assert response.status_code == 202
+    body = response.json()
+    assert body["job_id"]
+    assert body["status"] in {"queued", "running", "succeeded"}
+
+
+def test_preview_rejects_traversal(client: TestClient) -> None:
+    response = client.post("/videos/preview", json={"path": "../secret.mp4"})
+    assert response.status_code == 400
+
+
+def test_preview_rejects_absolute_path(client: TestClient) -> None:
+    response = client.post("/videos/preview", json={"path": "/etc/passwd"})
+    assert response.status_code == 400
+
+
+def test_preview_rejects_missing_file(client: TestClient) -> None:
+    response = client.post("/videos/preview", json={"path": "nope.mp4"})
+    assert response.status_code == 404
+
+
+def test_preview_rejects_unsupported_extension(client: TestClient) -> None:
+    response = client.post("/videos/preview", json={"path": "notes.txt"})
+    assert response.status_code == 415
+
+
+def test_preview_rejects_unknown_strategy(client: TestClient) -> None:
+    response = client.post(
+        "/videos/preview", json={"path": "clip.mp4", "strategy": "stretch"}
+    )
+    assert response.status_code == 422
+
+
+def test_preview_requires_path_field(client: TestClient) -> None:
+    response = client.post("/videos/preview", json={})
+    assert response.status_code == 422
+
+
+def test_job_status_lookup(client: TestClient) -> None:
+    created = client.post("/videos/preview", json={"path": "clip.mp4"}).json()
+    job_id = created["job_id"]
+
+    response = client.get(f"/videos/jobs/{job_id}")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["job_id"] == job_id
+    assert body["source"] == "clip.mp4"
+    assert "status" in body
+
+
+def test_job_status_unknown_id(client: TestClient) -> None:
+    response = client.get("/videos/jobs/does-not-exist")
+    assert response.status_code == 404
