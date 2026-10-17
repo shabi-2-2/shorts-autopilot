@@ -15,7 +15,8 @@ APIs are wired up yet, and no credentials are stored in this repository.
 ## Requirements
 
 - Python 3.13
-- FFmpeg (local rendering, added in a later phase)
+- FFmpeg (installed in Phase 2)
+- whisper.cpp (installed in Phase 2)
 - Docker (for n8n Community Edition, added in a later phase)
 
 ## Setup
@@ -78,11 +79,65 @@ Diagnostic (makes at most one small text-only request):
 Set `GEMINI_API_KEY` and `GEMINI_MODEL` in `.env` first. Output shows the
 selected model and the response text; the key is never displayed.
 
+## Local video pipeline (Phase 2)
+
+Phase 2 turns one source video into ready-to-review vertical shorts, all
+locally. No YouTube, Gmail, or publishing code exists yet.
+
+Flow: `ffprobe` the file → extract mono 16 kHz audio with `ffmpeg` →
+transcribe locally with `whisper.cpp` → ask Gemini for a validated clip plan →
+render each clip to a 1080x1920 MP4 with `ffmpeg`.
+
+- Only transcript text and metadata are sent to Gemini. Source footage never
+  leaves the machine.
+- Every clip plan field is re-validated locally: boundaries against the source
+  duration, minimum/maximum clip length, required non-empty text fields, and
+  non-overlapping cuts (overlaps allowed only with an explicit justification).
+- The transcript is treated as untrusted data; the prompt forbids inventing
+  dialogue or claiming visual events were verified.
+- No automatic model fallback and no paid model can ever be selected here.
+
+### API
+
+- `POST /videos/preview` — body `{"path": "clip.mp4", "strategy": "crop"|"pad",
+  "burn_captions": bool}`. Returns `202` with a job id immediately; the heavy
+  work runs in the background. The path must be a file directly inside the
+  configured incoming directory (absolute paths, `..` traversal, symlink
+  escapes, unknown extensions, and missing files are rejected with `400`,
+  `415`, or `404`).
+- `GET /videos/jobs/{job_id}` — inspect status, stage, errors, and artifacts.
+
+### Required manual setup
+
+`ffmpeg` and the `whisper-cli` binary are detected automatically. A whisper
+model must be provided by you; nothing is ever downloaded automatically:
+
+1. Install whisper.cpp if it is missing (e.g. `brew install whisper-cpp`).
+2. Download a model manually, for example `ggml-base.en.bin` from the
+   <https://huggingface.co/ggerganov/whisper.cpp> repository.
+3. In `.env`, set `WHISPER_MODEL_PATH` to that file's absolute path (plus the
+   optional `WHISPER_CLI_PATH`, `WHISPER_TIMEOUT_SECONDS`, `WHISPER_LANGUAGE`,
+   `WHISPER_WORD_TIMESTAMPS`, `INCOMING_VIDEO_DIR`, `DATA_DIR`).
+
+### Caption burn-in caveat
+
+Caption burn-in needs an ffmpeg built with libass. Some Homebrew builds omit
+it, in which case requesting `burn_captions: true` raises a clear error and the
+`.srt` sidecar is still produced. Rendering without burn-in always works.
+
 ## Project layout
 
 ```
 app/            FastAPI application package
+  config.py       Local path configuration
+  main.py         App + health endpoint
+  routers/videos.py   POST /videos/preview, GET /videos/jobs/{id}
+  services/       media, paths, transcription, edit_planner, renderer, video_pipeline,
+                  gemini_client, gemini_models
+scripts/        Manual diagnostics (Gemini)
 tests/          Pytest test suite
+incoming/       Source videos (git-ignored, you provide them)
+data/           Job artifacts (git-ignored, generated)
 requirements.txt  Pinned dependencies
 .env.example    Placeholder environment variable names
 ```

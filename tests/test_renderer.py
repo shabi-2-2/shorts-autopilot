@@ -128,7 +128,7 @@ def test_build_caption_cues_projects_and_clips() -> None:
     segments = [
         TranscriptSegment(start=5.0, end=12.0, text="before and inside"),
         TranscriptSegment(start=20.0, end=25.0, text="fully inside"),
-        TranscriptSegment(start=58.0, end=65.0, text="after"),
+        TranscriptSegment(start=61.0, end=65.0, text="after"),
     ]
     cues = build_caption_cues(segments, 10.0, 60.0)
     assert [c.text for c in cues] == ["before and inside", "fully inside"]

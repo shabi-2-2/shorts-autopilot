@@ -224,7 +224,10 @@ def ffmpeg_has_filter(
         return False
     if proc.returncode != 0:
         return False
-    return bool(re.search(rf"(?m)^\s*[.TSC|]{2,4}\s+{re.escape(name)}\s", proc.stdout or ""))
+    # NOTE: braces must be doubled inside this f-string so the regex quantifier
+    # survives; a single "{2,4}" would be parsed as an f-string tuple field.
+    pattern = rf"(?m)^\s*[.TSC|]{{2,4}}\s+{re.escape(name)}\s"
+    return bool(re.search(pattern, proc.stdout or ""))
 
 
 def extract_audio(
