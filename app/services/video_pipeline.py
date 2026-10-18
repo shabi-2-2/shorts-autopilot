@@ -12,6 +12,7 @@ edit planner.
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
 import threading
 import time
@@ -20,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from app.config import AppPaths
+from app.config import AppPaths, resolve_paths
 from app.services.edit_planner import EditPlan, plan_edits
 from app.services.media import MediaInfo, extract_audio, probe_media
 from app.services.renderer import (
@@ -41,6 +42,7 @@ STATUS_QUEUED = "queued"
 STATUS_RUNNING = "running"
 STATUS_SUCCEEDED = "succeeded"
 STATUS_FAILED = "failed"
+STATUS_INTERRUPTED = "interrupted"
 
 # Pipeline stages, reported for progress and diagnostics.
 STAGE_PROBING = "probing"
@@ -49,6 +51,14 @@ STAGE_TRANSCRIBING = "transcribing"
 STAGE_PLANNING = "planning"
 STAGE_RENDERING = "rendering"
 STAGE_DONE = "done"
+
+
+class JobStoreError(RuntimeError):
+    """Base error for job store operations."""
+
+
+class JobStoreCorruptError(JobStoreError):
+    """Raised when the SQLite database file is corrupted or not a valid database."""
 
 
 class PipelineError(RuntimeError):
@@ -133,41 +143,309 @@ class JobRecord:
 
 
 class JobStore:
-    """Thread-safe, in-memory job store.
+    """Thread-safe persistent job store backed by SQLite standard library.
 
-    State is deliberately not persisted yet; a later phase can back this with
-    SQLite. Nothing here performs I/O or network access.
+    Uses SQLite with write-ahead logging (WAL) mode for concurrency and safety.
+    Preserves job state across application and worker restarts. Missing
+    databases are created safely, and corrupt databases are detected without
+    silently deleting job records.
+
+    Note: Interrupted jobs (e.g. from server restarts) remain in their persisted
+    state and do not automatically resume execution. Auto-recovery is planned for
+    a subsequent phase.
     """
 
-    def __init__(self) -> None:
-        self._jobs: dict[str, JobRecord] = {}
-        self._lock = threading.Lock()
+    def __init__(self, db_path: Path | str | None = None) -> None:
+        if db_path is None:
+            db_path = resolve_paths().db_path
+        self._db_path = Path(db_path) if str(db_path) != ":memory:" else ":memory:"
+        self._lock = threading.RLock()
+        self._local = threading.local()
+        self._connections: set[sqlite3.Connection] = set()
+        self._cache: dict[str, JobRecord] = {}
 
-    def create(self, source_name: str, source_path: Path) -> JobRecord:
+        self._anchor_conn: sqlite3.Connection | None = None
+        if self._db_path == ":memory:":
+            self._mem_uri = f"file:mem_{id(self)}?mode=memory&cache=shared"
+            self._anchor_conn = sqlite3.connect(self._mem_uri, uri=True, timeout=10.0)
+
+        self._init_db()
+
+    def _create_connection(self) -> sqlite3.Connection:
+        if self._db_path == ":memory:":
+            conn = sqlite3.connect(
+                self._mem_uri,
+                uri=True,
+                timeout=10.0,
+                check_same_thread=False,
+            )
+        else:
+            Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(
+                str(self._db_path),
+                timeout=10.0,
+                check_same_thread=False,
+            )
+
+        conn.row_factory = sqlite3.Row
+
+        try:
+            if self._db_path != ":memory:":
+                conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreCorruptError(
+                f"Failed to configure database at '{self._db_path}': {exc}"
+            ) from exc
+
+        with self._lock:
+            self._connections.add(conn)
+        return conn
+
+    def _get_connection(self) -> sqlite3.Connection:
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = self._create_connection()
+            self._local.conn = conn
+        return conn
+
+    def _init_db(self) -> None:
+        if self._db_path != ":memory:":
+            path = Path(self._db_path)
+            if path.is_file() and path.stat().st_size > 0:
+                try:
+                    conn = self._get_connection()
+                    rows = conn.execute("PRAGMA integrity_check;").fetchall()
+                    if not rows or rows[0][0] != "ok":
+                        details = "; ".join(str(r[0]) for r in rows)
+                        raise JobStoreCorruptError(
+                            f"Database at '{self._db_path}' failed integrity check: {details}"
+                        )
+                except sqlite3.DatabaseError as exc:
+                    raise JobStoreCorruptError(
+                        f"Database at '{self._db_path}' is corrupt or unreadable: {exc}"
+                    ) from exc
+
+        conn = self._get_connection()
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS jobs (
+                        id TEXT PRIMARY KEY,
+                        source_name TEXT NOT NULL,
+                        source_path TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        stage TEXT NOT NULL DEFAULT '',
+                        error TEXT,
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL,
+                        artifacts_dir TEXT,
+                        clips TEXT NOT NULL DEFAULT '[]'
+                    );
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at);"
+                )
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreCorruptError(
+                f"Failed to initialize schema in database at '{self._db_path}': {exc}"
+            ) from exc
+
+    def _row_to_record(self, row: sqlite3.Row) -> JobRecord:
+        clips_data = row["clips"]
+        if clips_data:
+            try:
+                clips = json.loads(clips_data)
+            except json.JSONDecodeError:
+                clips = []
+        else:
+            clips = []
+
+        job_id = row["id"]
+        with self._lock:
+            cached = self._cache.get(job_id)
+            if cached is not None:
+                cached.source_name = row["source_name"]
+                cached.source_path = row["source_path"]
+                cached.status = row["status"]
+                cached.stage = row["stage"]
+                cached.error = row["error"]
+                cached.created_at = row["created_at"]
+                cached.updated_at = row["updated_at"]
+                cached.artifacts_dir = row["artifacts_dir"]
+                cached.clips = clips
+                return cached
+
+            record = JobRecord(
+                id=job_id,
+                source_name=row["source_name"],
+                source_path=row["source_path"],
+                status=row["status"],
+                stage=row["stage"],
+                error=row["error"],
+                created_at=row["created_at"],
+                updated_at=row["updated_at"],
+                artifacts_dir=row["artifacts_dir"],
+                clips=clips,
+            )
+            self._cache[job_id] = record
+            return record
+
+    def create(self, source_name: str, source_path: Path | str) -> JobRecord:
         job = JobRecord(
             id=uuid.uuid4().hex,
             source_name=source_name,
             source_path=str(source_path),
         )
+        conn = self._get_connection()
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO jobs (
+                        id, source_name, source_path, status, stage, error,
+                        created_at, updated_at, artifacts_dir, clips
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        job.id,
+                        job.source_name,
+                        job.source_path,
+                        job.status,
+                        job.stage,
+                        job.error,
+                        job.created_at,
+                        job.updated_at,
+                        job.artifacts_dir,
+                        json.dumps(job.clips),
+                    ),
+                )
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreError(f"Failed to persist job {job.id}: {exc}") from exc
+
         with self._lock:
-            self._jobs[job.id] = job
+            self._cache[job.id] = job
         return job
 
     def get(self, job_id: str) -> JobRecord | None:
-        with self._lock:
-            return self._jobs.get(job_id)
+        conn = self._get_connection()
+        try:
+            cursor = conn.execute(
+                """
+                SELECT id, source_name, source_path, status, stage, error,
+                       created_at, updated_at, artifacts_dir, clips
+                FROM jobs WHERE id = ?;
+                """,
+                (job_id,),
+            )
+            row = cursor.fetchone()
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreError(f"Failed to query job {job_id}: {exc}") from exc
+
+        if row is None:
+            return None
+        return self._row_to_record(row)
 
     def update(self, job_id: str, **changes: Any) -> JobRecord:
-        with self._lock:
-            job = self._jobs[job_id]
-            for key, value in changes.items():
-                setattr(job, key, value)
-            job.updated_at = time.time()
-            return job
+        conn = self._get_connection()
+        try:
+            cursor = conn.execute("SELECT id FROM jobs WHERE id = ?;", (job_id,))
+            if cursor.fetchone() is None:
+                raise KeyError(f"Unknown job: {job_id}")
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreError(f"Failed to check job {job_id}: {exc}") from exc
+
+        allowed_fields = {
+            "source_name",
+            "source_path",
+            "status",
+            "stage",
+            "error",
+            "created_at",
+            "updated_at",
+            "artifacts_dir",
+            "clips",
+        }
+
+        updated_at = changes.pop("updated_at", time.time())
+        update_dict: dict[str, Any] = {"updated_at": updated_at}
+
+        for k, v in changes.items():
+            if k not in allowed_fields:
+                continue
+            if k == "clips":
+                update_dict["clips"] = json.dumps(v)
+            elif k == "source_path":
+                update_dict["source_path"] = str(v)
+            else:
+                update_dict[k] = v
+
+        set_clause = ", ".join(f"{col} = ?" for col in update_dict)
+        params = list(update_dict.values()) + [job_id]
+
+        try:
+            with conn:
+                conn.execute(
+                    f"UPDATE jobs SET {set_clause} WHERE id = ?;",
+                    params,
+                )
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreError(f"Failed to update job {job_id}: {exc}") from exc
+
+        updated_job = self.get(job_id)
+        if updated_job is None:
+            raise KeyError(f"Unknown job: {job_id}")
+        return updated_job
 
     def all(self) -> list[JobRecord]:
+        conn = self._get_connection()
+        try:
+            cursor = conn.execute(
+                """
+                SELECT id, source_name, source_path, status, stage, error,
+                       created_at, updated_at, artifacts_dir, clips
+                FROM jobs ORDER BY created_at ASC;
+                """
+            )
+            rows = cursor.fetchall()
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreError(f"Failed to fetch jobs: {exc}") from exc
+
+        return [self._row_to_record(row) for row in rows]
+
+    def record_interrupted(
+        self, job_id: str, *, reason: str = "Interrupted by server restart"
+    ) -> JobRecord:
+        """Explicitly record an interrupted state for an unfinished job.
+
+        Interrupted jobs do not automatically resume execution. Recovery of
+        interrupted jobs is planned for a subsequent phase.
+        """
+        return self.update(job_id, status=STATUS_INTERRUPTED, error=reason)
+
+    def close(self) -> None:
+        """Close connections associated with this store."""
         with self._lock:
-            return list(self._jobs.values())
+            for c in list(self._connections):
+                try:
+                    c.close()
+                except Exception:
+                    pass
+            self._connections.clear()
+            if self._anchor_conn is not None:
+                try:
+                    self._anchor_conn.close()
+                except Exception:
+                    pass
+                self._anchor_conn = None
+        self._local.conn = None
 
 
 # Process-wide store shared by the API layer. The instance is stashed on the
@@ -179,12 +457,13 @@ class JobStore:
 _PACKAGE_NAME = __name__.rpartition(".")[0]
 
 
-def get_job_store() -> JobStore:
+def get_job_store(db_path: Path | str | None = None) -> JobStore:
     """Return the single process-wide job store, creating it on first use."""
     package = sys.modules[_PACKAGE_NAME]
     store = getattr(package, "_job_store", None)
-    if store is None:
-        store = JobStore()
+    target_path = Path(db_path) if db_path is not None and str(db_path) != ":memory:" else db_path
+    if store is None or (target_path is not None and getattr(store, "_db_path", None) != target_path):
+        store = JobStore(db_path=db_path)
         setattr(package, "_job_store", store)
     return store
 

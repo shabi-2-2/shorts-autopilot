@@ -16,6 +16,7 @@ from app.config import (
     DEFAULT_INCOMING_DIR,
     ENV_DATA_DIR,
     ENV_INCOMING_DIR,
+    ENV_JOBS_DB_PATH,
     PROJECT_ROOT,
     resolve_paths,
 )
@@ -114,3 +115,19 @@ def test_jobs_dir_is_derived_from_data_dir(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.delenv(ENV_DATA_DIR, raising=False)
     paths = resolve_paths()
     assert paths.jobs_dir == paths.data_dir / "jobs"
+
+
+def test_db_path_is_derived_from_data_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(ENV_DATA_DIR, raising=False)
+    monkeypatch.delenv(ENV_JOBS_DB_PATH, raising=False)
+    paths = resolve_paths()
+    assert paths.db_path == paths.data_dir / "jobs.db"
+
+
+def test_db_path_env_override_wins(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    override = tmp_path / "custom" / "custom_jobs.db"
+    monkeypatch.setenv(ENV_JOBS_DB_PATH, str(override))
+    paths = resolve_paths()
+    assert paths.db_path == override

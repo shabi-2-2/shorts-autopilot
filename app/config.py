@@ -13,6 +13,7 @@ from pathlib import Path
 # Environment variable names.
 ENV_INCOMING_DIR = "INCOMING_VIDEO_DIR"
 ENV_DATA_DIR = "DATA_DIR"
+ENV_JOBS_DB_PATH = "JOBS_DB_PATH"
 
 # Project root is derived from this file's location (the package directory is
 # ``<root>/app``), so path resolution never depends on the process working
@@ -40,6 +41,14 @@ class AppPaths:
     def jobs_dir(self) -> Path:
         """Directory holding per-job intermediate artifacts."""
         return self.data_dir / "jobs"
+
+    @property
+    def db_path(self) -> Path:
+        """Path to the SQLite database holding persistent job records."""
+        override = os.environ.get(ENV_JOBS_DB_PATH, "").strip()
+        if override:
+            return Path(override).expanduser()
+        return self.data_dir / "jobs.db"
 
 
 def resolve_paths() -> AppPaths:

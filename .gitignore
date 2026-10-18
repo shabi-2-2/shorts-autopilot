@@ -30,8 +30,14 @@ tokens/
 
 # Local databases (SQLite job state, approval records)
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
 data/
 
 # Generated / rendered video and audio artifacts
