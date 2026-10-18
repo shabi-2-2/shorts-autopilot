@@ -430,6 +430,65 @@ class JobStore:
         """
         return self.update(job_id, status=STATUS_INTERRUPTED, error=reason)
 
+    def recover_interrupted_jobs(
+        self,
+        *,
+        running_reason: str = "Interrupted by server restart while running",
+        queued_reason: str = "Interrupted by server restart while queued before execution began",
+    ) -> list[JobRecord]:
+        """Identify jobs left in queued/running states by an aborted process and mark them interrupted.
+
+        Completed and failed jobs remain unchanged. No jobs are automatically
+        resumed or rerun. Intermediate artifacts are preserved on disk.
+        """
+        conn = self._get_connection()
+        try:
+            cursor = conn.execute(
+                """
+                SELECT id, stage, status
+                FROM jobs
+                WHERE status IN (?, ?);
+                """,
+                (STATUS_QUEUED, STATUS_RUNNING),
+            )
+            stale_rows = cursor.fetchall()
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreError(f"Failed to scan for interrupted jobs: {exc}") from exc
+
+        if not stale_rows:
+            return []
+
+        recovered: list[JobRecord] = []
+        now = time.time()
+        for row in stale_rows:
+            job_id = row["id"]
+            old_status = row["status"]
+            stage = row["stage"]
+            if old_status == STATUS_RUNNING:
+                stage_str = f" (stage: {stage})" if stage else ""
+                error = f"{running_reason}{stage_str}"
+            else:
+                error = queued_reason
+
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        UPDATE jobs
+                        SET status = ?, error = ?, updated_at = ?
+                        WHERE id = ?;
+                        """,
+                        (STATUS_INTERRUPTED, error, now, job_id),
+                    )
+            except sqlite3.DatabaseError as exc:
+                raise JobStoreError(f"Failed to mark job {job_id} as interrupted: {exc}") from exc
+
+            rec = self.get(job_id)
+            if rec is not None:
+                recovered.append(rec)
+
+        return recovered
+
     def close(self) -> None:
         """Close connections associated with this store."""
         with self._lock:

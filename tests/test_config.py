@@ -8,6 +8,7 @@ temporary directory (except read-only checks against the real project root).
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,7 @@ from app.config import (
     ENV_INCOMING_DIR,
     ENV_JOBS_DB_PATH,
     PROJECT_ROOT,
+    load_dotenv_if_present,
     resolve_paths,
 )
 
@@ -131,3 +133,19 @@ def test_db_path_env_override_wins(
     monkeypatch.setenv(ENV_JOBS_DB_PATH, str(override))
     paths = resolve_paths()
     assert paths.db_path == override
+
+
+def test_load_dotenv_if_present(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    fake_root = tmp_path / "project"
+    fake_root.mkdir()
+    env_file = fake_root / ".env"
+    env_file.write_text("TEST_CONFIG_FOO=bar_value\n")
+
+    monkeypatch.setattr("app.config.PROJECT_ROOT", fake_root)
+    monkeypatch.delenv("TEST_CONFIG_FOO", raising=False)
+
+    load_dotenv_if_present()
+    assert os.environ.get("TEST_CONFIG_FOO") == "bar_value"
+    monkeypatch.delenv("TEST_CONFIG_FOO", raising=False)

@@ -136,3 +136,48 @@ def test_preview_route_uses_project_data_incoming_by_default(
 
     # The spy proves the route actually consulted the resolved config.
     assert seen["incoming_dir"] == PROJECT_ROOT / "data" / "incoming"
+
+
+def test_preview_forwards_burn_captions_to_job(
+    client: TestClient, monkeypatch
+) -> None:
+    """The API must pass burn_captions through to the background job.
+
+    Regression guard: a dropped flag here silently produced clips with no
+    visible captions while the job still reported success.
+    """
+    import app.services.video_pipeline as pipeline_module
+
+    captured: dict = {}
+
+    def recording_run_job(job_id: str, **kwargs: Any):
+        captured.update(kwargs)
+        return kwargs["store"].get(job_id)
+
+    monkeypatch.setattr(pipeline_module, "run_job", recording_run_job)
+
+    response = client.post(
+        "/videos/preview",
+        json={"path": "clip.mp4", "burn_captions": True, "strategy": "pad"},
+    )
+    assert response.status_code == 202
+    assert captured["burn_captions"] is True
+    assert captured["render_options"].strategy == "pad"
+
+
+def test_preview_defaults_burn_captions_to_false(
+    client: TestClient, monkeypatch
+) -> None:
+    import app.services.video_pipeline as pipeline_module
+
+    captured: dict = {}
+
+    def recording_run_job(job_id: str, **kwargs: Any):
+        captured.update(kwargs)
+        return kwargs["store"].get(job_id)
+
+    monkeypatch.setattr(pipeline_module, "run_job", recording_run_job)
+
+    response = client.post("/videos/preview", json={"path": "clip.mp4"})
+    assert response.status_code == 202
+    assert captured["burn_captions"] is False

@@ -63,3 +63,6 @@ work/
 
 # Source footage the local pipeline reads from (never commit user video)
 incoming/
+
+# Local Whisper model files (download separately)
+/models/*.bin

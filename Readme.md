@@ -104,6 +104,11 @@ render each clip to a 1080x1920 MP4 with `ffmpeg`.
   non-overlapping cuts (overlaps allowed only with an explicit justification).
 - The transcript is treated as untrusted data; the prompt forbids inventing
   dialogue or claiming visual events were verified.
+- The plan is requested as structured JSON (`response_mime_type` plus an
+  explicit schema), so the model cannot answer with prose or markdown fences.
+  The output budget is sized for a full plan plus the model's thinking budget,
+  and a reply cut off at the token cap raises an explicit truncation error
+  instead of a vague "not valid JSON" message.
 - No automatic model fallback and no paid model can ever be selected here.
 
 ### API
@@ -128,11 +133,27 @@ model must be provided by you; nothing is ever downloaded automatically:
    optional `WHISPER_CLI_PATH`, `WHISPER_TIMEOUT_SECONDS`, `WHISPER_LANGUAGE`,
    `WHISPER_WORD_TIMESTAMPS`, `INCOMING_VIDEO_DIR`, `DATA_DIR`).
 
-### Caption burn-in caveat
+### Caption burn-in
 
-Caption burn-in needs an ffmpeg built with libass. Some Homebrew builds omit
-it, in which case requesting `burn_captions: true` raises a clear error and the
-`.srt` sidecar is still produced. Rendering without burn-in always works.
+Burn-in uses ffmpeg's `subtitles` filter, which needs a build compiled with
+libass. Check a binary with `ffmpeg -filters | grep subtitles`. Homebrew's
+plain `ffmpeg` bottle may omit libass even though the library is installed; the
+`ffmpeg-full` formula includes it.
+
+- The `.srt` sidecar is always written next to each clip with **clip-relative**
+  timestamps, and is kept even when captions are also burned in.
+- When `burn_captions: true` and the active ffmpeg cannot burn captions, the
+  clip is **not** rendered: the job fails with an actionable error instead of
+  producing an uncaptioned video silently.
+- To enable burn-in without changing your default `ffmpeg`, point `FFMPEG_PATH`
+  at a libass-enabled binary, e.g.
+
+  ```bash
+  FFMPEG_PATH="$(brew --prefix ffmpeg-full)/bin/ffmpeg" .venv/bin/uvicorn app.main:app
+  ```
+
+  The capability check inspects the same binary that renders, so `FFMPEG_PATH`
+  is honored. Rendering with `burn_captions: false` always works.
 
 ## Project layout
 

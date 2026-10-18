@@ -55,6 +55,58 @@ def test_model_path_not_a_file_raises(monkeypatch, tmp_path: Path) -> None:
         resolve_whisper_config()
 
 
+def test_nonexistent_relative_model_path_raises(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("WHISPER_CLI_PATH", "/bin/echo")
+    monkeypatch.setenv("WHISPER_MODEL_PATH", "models/nonexistent.bin")
+    monkeypatch.setattr(tr, "PROJECT_ROOT", tmp_path)
+    with pytest.raises(WhisperModelMissingError):
+        resolve_whisper_config()
+
+
+def test_directory_model_path_raises(monkeypatch, tmp_path: Path) -> None:
+    dir_path = tmp_path / "model_dir"
+    dir_path.mkdir()
+    monkeypatch.setenv("WHISPER_CLI_PATH", "/bin/echo")
+    monkeypatch.setenv("WHISPER_MODEL_PATH", str(dir_path))
+    with pytest.raises(WhisperModelMissingError):
+        resolve_whisper_config()
+
+
+def test_resolve_config_valid_relative_path(monkeypatch, tmp_path: Path) -> None:
+    fake_cli = tmp_path / "whisper-cli"
+    fake_cli.write_text("#!/bin/sh\n")
+    fake_root = tmp_path / "project_root"
+    models_dir = fake_root / "models"
+    models_dir.mkdir(parents=True)
+    model = models_dir / "ggml-small.en.bin"
+    model.write_bytes(b"model data")
+
+    monkeypatch.setenv("WHISPER_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("WHISPER_MODEL_PATH", "models/ggml-small.en.bin")
+    monkeypatch.setattr(tr, "PROJECT_ROOT", fake_root)
+
+    cfg = resolve_whisper_config()
+    assert cfg.model_path == model
+    assert cfg.model_path.is_file()
+    assert cfg.model_path.is_absolute()
+
+
+def test_resolve_config_valid_absolute_path(monkeypatch, tmp_path: Path) -> None:
+    fake_cli = tmp_path / "whisper-cli"
+    fake_cli.write_text("#!/bin/sh\n")
+    model = tmp_path / "custom" / "abs_model.bin"
+    model.parent.mkdir()
+    model.write_bytes(b"model data")
+
+    monkeypatch.setenv("WHISPER_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("WHISPER_MODEL_PATH", str(model))
+
+    cfg = resolve_whisper_config()
+    assert cfg.model_path == model
+    assert cfg.model_path.is_file()
+    assert cfg.model_path.is_absolute()
+
+
 def test_resolve_config_happy_path(monkeypatch, tmp_path: Path) -> None:
     cli = tmp_path / "whisper-cli"
     cli.write_text("#!/bin/sh\n")

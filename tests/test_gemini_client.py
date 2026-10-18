@@ -12,6 +12,7 @@ from unittest import mock
 
 import pytest
 from google.genai import errors as genai_errors
+from google.genai import types
 
 from app.services import gemini_client as gc
 from app.services.gemini_models import FREE_TIER_MODELS, is_free_tier_eligible
@@ -94,9 +95,17 @@ def test_settings_repr_redacts_api_key() -> None:
 # --- generate_short_text with a fake client ------------------------------
 
 
+class _FakeCandidate:
+    def __init__(self, finish_reason: Any = None) -> None:
+        self.finish_reason = finish_reason
+
+
 class _FakeResponse:
-    def __init__(self, text: str | None) -> None:
+    def __init__(self, text: str | None, finish_reason: Any = None) -> None:
         self.text = text
+        self.candidates = (
+            [_FakeCandidate(finish_reason)] if finish_reason is not None else []
+        )
 
 
 class _FakeModels:
@@ -179,10 +188,197 @@ def test_server_error_maps_to_request_error() -> None:
         gc.generate_short_text("hi", settings=_settings(), client=client)
 
 
+# --- HTTP 503 / transient server errors ----------------------------------
+
+
+def _server_error(status: int) -> genai_errors.ServerError:
+    return genai_errors.ServerError(
+        status,
+        {
+            "error": {
+                "code": status,
+                "message": "The model is overloaded. Please try again later.",
+                "status": "UNAVAILABLE",
+            }
+        },
+    )
+
+
+def test_503_is_a_temporary_server_error_not_a_config_problem() -> None:
+    client = _FakeClient(lambda _kw: _server_error(503))
+    with pytest.raises(gc.GeminiServerError) as exc:
+        gc.generate_short_text("hi", settings=_settings(), client=client)
+
+    message = str(exc.value)
+    assert "503" in message
+    assert "temporary" in message
+    assert "not a configuration or model-name problem" in message
+    # Exactly one request, same model: no retry and no fallback.
+    assert len(client.models.calls) == 1
+    assert all(c["model"] == "gemini-2.0-flash" for c in client.models.calls)
+
+
+def test_server_error_is_a_request_error_subclass() -> None:
+    assert issubclass(gc.GeminiServerError, gc.GeminiRequestError)
+
+
+@pytest.mark.parametrize("status", [500, 502, 503, 504])
+def test_5xx_statuses_are_reported_as_temporary(status: int) -> None:
+    client = _FakeClient(lambda _kw, s=status: _server_error(s))
+    with pytest.raises(gc.GeminiServerError) as exc:
+        gc.generate_short_text("hi", settings=_settings(), client=client)
+    assert str(status) in str(exc.value)
+    assert len(client.models.calls) == 1
+
+
+def test_503_is_not_confused_with_model_or_config_errors() -> None:
+    """503 must be type-distinguishable from wrong-model and bad-config cases."""
+    unavailable = _FakeClient(lambda _kw: _server_error(503))
+    with pytest.raises(gc.GeminiServerError) as exc:
+        gc.generate_short_text("hi", settings=_settings(), client=unavailable)
+    for unrelated in (
+        gc.GeminiModelUnavailableError,
+        gc.GeminiConfigurationError,
+        gc.GeminiAuthError,
+        gc.GeminiQuotaError,
+    ):
+        assert not isinstance(exc.value, unrelated)
+
+    # A wrong model name is HTTP 404, which maps to a different type.
+    not_found = _FakeClient(lambda _kw: _client_error(404))
+    with pytest.raises(gc.GeminiModelUnavailableError):
+        gc.generate_short_text("hi", settings=_settings(), client=not_found)
+
+    # Bad configuration is rejected before any request is made.
+    with mock.patch.dict(
+        os.environ,
+        {
+            "GEMINI_API_KEY": "test-key-not-real",
+            "GEMINI_MODEL": "gemini-3.1-pro-preview",
+        },
+        clear=True,
+    ):
+        with pytest.raises(gc.GeminiModelNotAllowedError):
+            gc.generate_short_text("hi", client=_FakeClient(lambda _kw: _FakeResponse("no")))
+
+
+def test_non_4xx_5xx_api_error_is_translated() -> None:
+    client = _FakeClient(lambda _kw: genai_errors.APIError(302, {"error": {"code": 302}}))
+    with pytest.raises(gc.GeminiRequestError) as exc:
+        gc.generate_short_text("hi", settings=_settings(), client=client)
+    assert "302" in str(exc.value)
+    assert len(client.models.calls) == 1
+
+
+def test_503_makes_exactly_one_http_request() -> None:
+    """Transport-level proof: a 503 is not retried by the transport or by us.
+
+    The google-genai client's default retry policy is "never" (one attempt),
+    so a 503 produces a single HTTP request and a single exception.
+    """
+    import httpx
+    from google import genai
+    from google.genai import types
+
+    hits: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hits.append(1)
+        return httpx.Response(
+            503,
+            json={
+                "error": {
+                    "code": 503,
+                    "message": "overloaded",
+                    "status": "UNAVAILABLE",
+                }
+            },
+        )
+
+    client = genai.Client(
+        api_key="dummy-not-real",
+        http_options=types.HttpOptions(
+            httpx_client=httpx.Client(transport=httpx.MockTransport(handler))
+        ),
+    )
+
+    with pytest.raises(gc.GeminiServerError) as exc:
+        gc.generate_short_text(
+            "hi", settings=_settings(model="gemini-3.5-flash"), client=client
+        )
+
+    assert len(hits) == 1  # no repeated API requests
+    assert "gemini-3.5-flash" in str(exc.value)  # same model, no fallback
+    assert client._api_client._http_options.retry_options is None
+
+
 def test_empty_model_text_raises() -> None:
     client = _FakeClient(lambda _kw: _FakeResponse("   "))
     with pytest.raises(gc.GeminiRequestError):
         gc.generate_short_text("hi", settings=_settings(), client=client)
+
+
+def test_empty_model_text_reports_finish_reason() -> None:
+    client = _FakeClient(
+        lambda _kw: _FakeResponse("", finish_reason=types.FinishReason.SAFETY)
+    )
+    with pytest.raises(gc.GeminiRequestError) as exc:
+        gc.generate_short_text("hi", settings=_settings(), client=client)
+    assert "SAFETY" in str(exc.value)
+    # Still exactly one attempt, still no fallback model.
+    assert len(client.models.calls) == 1
+    assert all(c["model"] == "gemini-2.0-flash" for c in client.models.calls)
+
+
+# --- Structured output and truncation ------------------------------------
+
+
+def test_generate_requests_structured_json_when_asked() -> None:
+    schema = {
+        "type": "object",
+        "properties": {"clips": {"type": "array"}},
+        "required": ["clips"],
+    }
+    client = _FakeClient(lambda _kw: _FakeResponse('{"clips": []}'))
+    out = gc.generate_short_text(
+        "hi",
+        settings=_settings(),
+        client=client,
+        response_mime_type="application/json",
+        response_schema=schema,
+    )
+    assert out == '{"clips": []}'
+    config = client.models.calls[0]["config"]
+    assert config.response_mime_type == "application/json"
+    assert config.response_schema == schema
+
+
+def test_generate_defaults_to_no_structured_output() -> None:
+    client = _FakeClient(lambda _kw: _FakeResponse("plain text"))
+    gc.generate_short_text("hi", settings=_settings(), client=client)
+    config = client.models.calls[0]["config"]
+    assert config.response_mime_type is None
+    assert config.response_schema is None
+
+
+def test_truncated_response_raises_specific_error() -> None:
+    partial = '{"clips": [{"start": 10.0, "end": 30.0, "hook": "Wait'
+    client = _FakeClient(
+        lambda _kw: _FakeResponse(partial, finish_reason=types.FinishReason.MAX_TOKENS)
+    )
+    with pytest.raises(gc.GeminiResponseTruncatedError) as exc:
+        gc.generate_short_text("hi", settings=_settings(), client=client)
+
+    message = str(exc.value)
+    assert "output-token" in message
+    assert "max_output_tokens" in message
+    # A truncated reply is never retried and never triggers a model fallback.
+    assert len(client.models.calls) == 1
+    assert all(c["model"] == "gemini-2.0-flash" for c in client.models.calls)
+
+
+def test_truncated_error_is_a_request_error() -> None:
+    assert issubclass(gc.GeminiResponseTruncatedError, gc.GeminiRequestError)
 
 
 # --- Secret hygiene ------------------------------------------------------

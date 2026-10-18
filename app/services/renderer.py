@@ -6,9 +6,10 @@ Guarantees:
   crop or scale-and-pad strategy.
 * The selected time range is extracted; audio is normalized to a widely
   compatible AAC stream (or dropped cleanly when the source has none).
-* Captions can optionally be burned in. Burn-in requires an ffmpeg build with
-  the ``subtitles`` filter (libass); if it is unavailable we raise a clear
-  error instead of silently producing a clip without captions.
+* Captions can optionally be burned in with FFmpeg's ``subtitles`` filter.
+  Burn-in requires an ffmpeg build with libass; the capability check inspects
+  the same binary that performs the render, the subtitle file is validated
+  before FFmpeg runs, and a clip is never produced silently without captions.
 * Every FFmpeg call is an argument list with ``shell=False``. Subtitle paths and
   filter arguments are escaped, and no shell command is ever constructed from
   untrusted input.
@@ -201,6 +202,31 @@ def write_srt(cues: Sequence[CaptionCue], destination: Path | str) -> Path:
     return dest
 
 
+def validate_subtitle_file(path: Path | str) -> Path:
+    """Return the resolved SRT path after checking it can yield captions.
+
+    Called before FFmpeg runs so a missing, unreadable, or cue-less subtitle
+    file fails with an actionable error instead of producing a clip that looks
+    successful but has no visible captions.
+    """
+    resolved = Path(path).resolve()
+    if not resolved.is_file():
+        raise InvalidRenderRequestError(
+            f"Caption burn-in requested but the subtitle file is missing: {resolved}"
+        )
+    try:
+        content = resolved.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:  # pragma: no cover - defensive
+        raise InvalidRenderRequestError(
+            f"Caption subtitle file could not be read: {resolved} ({exc})"
+        ) from exc
+    if "-->" not in content:
+        raise InvalidRenderRequestError(
+            f"Caption subtitle file has no usable cues: {resolved}"
+        )
+    return resolved
+
+
 def build_ffmpeg_args(
     *,
     source: Path,
@@ -303,14 +329,19 @@ def render_clip(
             raise InvalidRenderRequestError(
                 "Caption burn-in requested but no caption cues were provided."
             )
-        if not ffmpeg_has_filter("subtitles"):
+        # Inspect the same binary that will do the render: a libass-enabled
+        # ffmpeg passed via ``ffmpeg_path`` (or FFMPEG_PATH) must not be
+        # rejected because the default ffmpeg on PATH lacks the filter.
+        if not ffmpeg_has_filter("subtitles", ffmpeg_path=ffmpeg_path):
             raise CaptionBurnUnsupportedError(
                 "This ffmpeg build has no 'subtitles' filter (libass missing), "
-                "so captions cannot be burned in. The SRT sidecar was still "
-                "written. Install an ffmpeg build with libass, or render "
-                "without burn-in."
+                "so captions cannot be burned in and no clip was produced. "
+                "Install a libass-enabled build (for example Homebrew's "
+                "'ffmpeg-full') and point FFMPEG_PATH at it, or render with "
+                "burn_captions=false and use the .srt sidecar."
             )
-        subtitle_path = caption_path
+        # Fail before ffmpeg starts if the subtitle file is missing or empty.
+        subtitle_path = validate_subtitle_file(caption_path)
 
     args = build_ffmpeg_args(
         source=src,

@@ -1,7 +1,11 @@
 """AI-assisted edit planning built on top of the existing Gemini client.
 
-The model is asked for a structured JSON list of self-contained clips. Every
-field is then validated locally before the plan is trusted:
+The model is asked for a structured JSON list of self-contained clips. The
+request uses Gemini's structured-output mode (an explicit response MIME type
+plus a schema) so the model cannot answer with prose or markdown fences; the
+parsed result is still validated locally, because a truncated or malformed
+response is always possible. Every field is then validated before the plan is
+trusted:
 
 * start/end must be numeric, ordered, inside the source duration,
 * clip length must fall within MIN/MAX bounds,
@@ -51,8 +55,50 @@ MAX_TITLE_CHARS = 120
 MAX_RATIONALE_CHARS = 600
 MAX_CAPTION_CHARS = 600
 
-# Larger than the client default so a full plan fits in one response.
-PLAN_MAX_OUTPUT_TOKENS = 2048
+# Output-token budget for one plan.
+#
+# This must fit the worst case the prompt allows: up to MAX_CLIPS clips, each
+# with a hook, title, rationale and caption bounded by the MAX_*_CHARS limits
+# below (about 1.5k characters per clip), plus JSON punctuation. On thinking
+# models (the configured Gemini 3.x family) the thinking budget is also drawn
+# from this cap, so it is sized generously rather than tightly. A tight cap
+# truncates the JSON mid-object and used to surface as a confusing "not valid
+# JSON" error.
+PLAN_MAX_OUTPUT_TOKENS = 8192
+
+# Structured-output schema for the plan. Sending this together with
+# response_mime_type="application/json" makes the model emit JSON in exactly
+# this shape instead of prose, commentary, or markdown fences. The parsed
+# result is validated locally either way.
+EDIT_PLAN_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "clips": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "start": {"type": "number"},
+                    "end": {"type": "number"},
+                    "hook": {"type": "string"},
+                    "title": {"type": "string"},
+                    "rationale": {"type": "string"},
+                    "caption": {"type": "string"},
+                    "justification": {"type": "string"},
+                },
+                "required": [
+                    "start",
+                    "end",
+                    "hook",
+                    "title",
+                    "rationale",
+                    "caption",
+                ],
+            },
+        }
+    },
+    "required": ["clips"],
+}
 
 # Tolerance for floating point comparisons against the source duration.
 _EPSILON = 0.05
@@ -130,7 +176,9 @@ def build_edit_plan_prompt(
         "said in the transcript.\n"
         "- You cannot see the video. Do NOT claim that any visual action, prop, "
         "gesture, or on-screen event occurs.\n"
-        "- Base \"rationale\" only on the transcript content.\n\n"
+        "- Base \"rationale\" only on the transcript content.\n"
+        "- Keep every text field concise: hook, title, rationale and caption "
+        "must each be under 200 characters.\n\n"
         "Return ONLY a JSON object of this exact shape, with no markdown and no "
         "commentary:\n"
         "{\n"
@@ -161,8 +209,9 @@ def plan_edits(
 ) -> EditPlan:
     """Ask Gemini for clips, then validate the response locally.
 
-    Reuses :func:`app.services.gemini_client.generate_short_text`, so the
-    free-tier allowlist and no-fallback guarantees still apply.
+    Reuses :func:`app.services.gemini_client.generate_short_text` with
+    structured JSON output enabled, so the free-tier allowlist and no-fallback
+    guarantees still apply.
     """
     if source_duration <= 0:
         raise EditPlanValidationError("source_duration must be positive.")
@@ -175,6 +224,8 @@ def plan_edits(
         settings=resolved,
         client=client,
         max_output_tokens=PLAN_MAX_OUTPUT_TOKENS,
+        response_mime_type="application/json",
+        response_schema=EDIT_PLAN_RESPONSE_SCHEMA,
     )
 
     return parse_edit_plan(
@@ -236,11 +287,25 @@ def _load_json(raw_text: str) -> Any:
         try:
             return json.loads(text[start : end + 1])
         except json.JSONDecodeError as exc:
-            raise EditPlanParseError(
-                "The model response was not valid JSON."
-            ) from exc
+            raise EditPlanParseError(_json_failure_message(text)) from exc
 
-    raise EditPlanParseError("The model response was not valid JSON.")
+    raise EditPlanParseError(_json_failure_message(text))
+
+
+def _json_failure_message(text: str) -> str:
+    """Explain a JSON parse failure without echoing untrusted model content."""
+    unbalanced = text.count("{") > text.count("}") or text.count("[") > text.count("]")
+    if unbalanced:
+        detail = (
+            "it looks truncated (unbalanced braces or brackets), which usually "
+            "means the model was stopped by the output-token limit"
+        )
+    else:
+        detail = "no complete JSON object was found in it"
+    return (
+        f"The model response was not valid JSON: {detail} "
+        f"({len(text)} characters received)."
+    )
 
 
 def _parse_clip(item: Any, index: int, source_duration: float) -> ClipPlan:

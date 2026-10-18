@@ -23,6 +23,8 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from app.config import PROJECT_ROOT
+
 ENV_WHISPER_CLI = "WHISPER_CLI_PATH"
 ENV_WHISPER_MODEL = "WHISPER_MODEL_PATH"
 ENV_WHISPER_TIMEOUT = "WHISPER_TIMEOUT_SECONDS"
@@ -107,15 +109,15 @@ class WhisperConfig:
     word_timestamps: bool = False
 
 
-def resolve_whisper_config() -> WhisperConfig:
+def resolve_whisper_config(project_root: Path | None = None) -> WhisperConfig:
     """Build a WhisperConfig from the environment.
 
     Raises:
         WhisperNotInstalledError: CLI not found and no override configured.
         WhisperModelMissingError: model path missing or not a file.
     """
-    cli = _resolve_cli()
-    model = _resolve_model()
+    cli = _resolve_cli(project_root=project_root)
+    model = _resolve_model(project_root=project_root)
     timeout = _as_positive_float(
         os.environ.get(ENV_WHISPER_TIMEOUT, ""), DEFAULT_TIMEOUT_SECONDS
     )
@@ -130,10 +132,13 @@ def resolve_whisper_config() -> WhisperConfig:
     )
 
 
-def _resolve_cli() -> str:
+def _resolve_cli(project_root: Path | None = None) -> str:
     configured = os.environ.get(ENV_WHISPER_CLI, "").strip()
     if configured:
         candidate = Path(configured).expanduser()
+        if not candidate.is_absolute():
+            root = project_root if project_root is not None else PROJECT_ROOT
+            candidate = root / candidate
         if not candidate.exists():
             raise WhisperNotInstalledError(
                 f"{ENV_WHISPER_CLI} points to a missing file: {configured}."
@@ -149,7 +154,7 @@ def _resolve_cli() -> str:
     return found
 
 
-def _resolve_model() -> Path:
+def _resolve_model(project_root: Path | None = None) -> Path:
     configured = os.environ.get(ENV_WHISPER_MODEL, "").strip()
     if not configured:
         raise WhisperModelMissingError(
@@ -159,13 +164,17 @@ def _resolve_model() -> Path:
             "WHISPER_MODEL_PATH to its absolute path. Models are never "
             "downloaded automatically."
         )
-    model = Path(configured).expanduser()
-    if not model.is_file():
+    candidate = Path(configured).expanduser()
+    if not candidate.is_absolute():
+        root = project_root if project_root is not None else PROJECT_ROOT
+        candidate = root / candidate
+
+    if not candidate.is_file():
         raise WhisperModelMissingError(
-            f"whisper.cpp model not found at {configured}. Set "
+            f"whisper.cpp model not found at {candidate}. Set "
             f"WHISPER_MODEL_PATH to an existing model file."
         )
-    return model
+    return candidate
 
 
 def transcribe(
@@ -186,13 +195,19 @@ def transcribe(
     _validate_audio_input(source)
 
     cfg = config or resolve_whisper_config()
-    if not Path(cfg.cli_path).exists():
+    cli_path = Path(cfg.cli_path)
+    if not cli_path.is_absolute():
+        cli_path = PROJECT_ROOT / cli_path
+    if not cli_path.exists():
         raise WhisperNotInstalledError(
             f"whisper.cpp CLI not found at {cfg.cli_path!r}."
         )
-    if not cfg.model_path.is_file():
+    model_path = cfg.model_path
+    if not model_path.is_absolute():
+        model_path = PROJECT_ROOT / model_path
+    if not model_path.is_file():
         raise WhisperModelMissingError(
-            f"whisper.cpp model not found at {str(cfg.model_path)!r}."
+            f"whisper.cpp model not found at {str(model_path)!r}."
         )
 
     base_tmp = Path(work_dir) if work_dir else Path(tempfile.mkdtemp(prefix="whisper-"))
@@ -201,9 +216,9 @@ def transcribe(
 
     json_flag = "-ojf" if cfg.word_timestamps else "-oj"
     cmd = [
-        cfg.cli_path,
+        str(cli_path),
         "-m",
-        str(cfg.model_path),
+        str(model_path),
         "-f",
         str(source),
         json_flag,

@@ -30,6 +30,29 @@ DEFAULT_INCOMING_DIR: Path = PROJECT_ROOT / "data" / "incoming"
 DEFAULT_DATA_DIR = "data"
 
 
+def load_dotenv_if_present() -> None:
+    """Load a local ``.env`` file into ``os.environ`` if one exists.
+
+    Uses ``python-dotenv``'s default behaviour (``override=False``), so
+    variables already set in the process environment (e.g. by container or
+    shell) always take precedence.
+    """
+    try:
+        from dotenv import load_dotenv
+
+        env_file = PROJECT_ROOT / ".env"
+        if env_file.is_file():
+            load_dotenv(env_file, override=False)
+        else:
+            load_dotenv(override=False)
+    except Exception:  # noqa: BLE001 - keep startup robust when dotenv fails
+        pass
+
+
+# Best-effort loading of local .env so configured paths and API keys are available.
+load_dotenv_if_present()
+
+
 @dataclass(frozen=True)
 class AppPaths:
     """Resolved local directories used by the video pipeline."""

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from typing import Any
 
 from google import genai
 from google.genai import errors as genai_errors
@@ -32,8 +33,14 @@ ENV_MODEL = "GEMINI_MODEL"
 # Fallback model name if GEMINI_MODEL is unset. This must be a free-tier model.
 DEFAULT_MODEL = "gemini-2.0-flash"
 
-# Keep responses short and cheap. Thinking is disabled so we never burn
-# free-tier tokens on hidden reasoning.
+# Keep responses short and cheap.
+#
+# NOTE: thinking is left at the model's default. On thinking models (the
+# Gemini 3.x family) the thinking budget is drawn from ``max_output_tokens``,
+# so that cap must fit both the hidden reasoning *and* the visible answer.
+# If it is too small the answer is truncated mid-JSON; callers should therefore
+# size ``max_output_tokens`` generously and rely on the explicit
+# ``GeminiResponseTruncatedError`` raised below rather than guessing.
 MAX_OUTPUT_TOKENS = 512
 TEMPERATURE = 0.7
 
@@ -66,6 +73,32 @@ class GeminiModelUnavailableError(RuntimeError):
 
 class GeminiRequestError(RuntimeError):
     """Catch-all for non-2xx errors that do not fit the categories above."""
+
+
+class GeminiServerError(GeminiRequestError):
+    """The API returned a 5xx error, e.g. HTTP 503 Service Unavailable.
+
+    The service was unavailable or overloaded, so this is temporary and is
+    deliberately distinct from the non-transient cases:
+
+    * :class:`GeminiModelUnavailableError` — the model name is wrong (HTTP 404);
+    * :class:`GeminiConfigurationError` / :class:`GeminiModelNotAllowedError` —
+      configuration problems, detected before any request is made;
+    * :class:`GeminiAuthError` — credentials rejected;
+    * :class:`GeminiQuotaError` — free-tier quota exhausted.
+
+    A 5xx is never retried automatically and never triggers a model switch;
+    callers decide whether to run again later.
+    """
+
+
+class GeminiResponseTruncatedError(GeminiRequestError):
+    """The model hit the output-token limit before finishing.
+
+    The reply is incomplete (for example JSON cut off mid-object), so it must
+    never be treated as a parsable answer. Nothing is retried automatically and
+    no other model is tried.
+    """
 
 
 @dataclass(frozen=True)
@@ -149,8 +182,14 @@ def generate_short_text(
     settings: GeminiSettings | None = None,
     client: genai.Client | None = None,
     max_output_tokens: int = MAX_OUTPUT_TOKENS,
+    response_mime_type: str | None = None,
+    response_schema: dict[str, Any] | None = None,
 ) -> str:
     """Send one short, text-only prompt and return the response text.
+
+    Pass ``response_mime_type="application/json"`` (optionally with a
+    ``response_schema`` dict) to ask Gemini for structured JSON output, which
+    stops the model from wrapping the answer in prose or markdown fences.
 
     Only free-tier models are permitted. Errors are translated into explicit,
     actionable exceptions; nothing is retried and no model fallback occurs.
@@ -160,6 +199,8 @@ def generate_short_text(
         GeminiAuthError: credentials rejected.
         GeminiQuotaError: free-tier quota exhausted (NOT retried).
         GeminiModelUnavailableError: model missing or unusable.
+        GeminiServerError: temporary 5xx (e.g. 503) — NOT retried.
+        GeminiResponseTruncatedError: the answer was cut off at the output cap.
         GeminiRequestError: any other API failure.
     """
     if not prompt or not prompt.strip():
@@ -168,10 +209,15 @@ def generate_short_text(
     resolved = settings or resolve_settings()
     active_client = client or build_client(resolved)
 
-    config = types.GenerateContentConfig(
-        max_output_tokens=max_output_tokens,
-        temperature=TEMPERATURE,
-    )
+    config_kwargs: dict[str, Any] = {
+        "max_output_tokens": max_output_tokens,
+        "temperature": TEMPERATURE,
+    }
+    if response_mime_type:
+        config_kwargs["response_mime_type"] = response_mime_type
+    if response_schema is not None:
+        config_kwargs["response_schema"] = response_schema
+    config = types.GenerateContentConfig(**config_kwargs)
 
     try:
         response = active_client.models.generate_content(
@@ -182,11 +228,27 @@ def generate_short_text(
     except genai_errors.ClientError as exc:
         raise _translate_client_error(exc, resolved.model) from None
     except genai_errors.ServerError as exc:
+        # 5xx: unavailable/overloaded. Temporary, and explicitly distinguished
+        # from a wrong model name (404) or bad configuration (which is caught
+        # before any request). Nothing is retried and no model is switched.
+        raise GeminiServerError(
+            f"Gemini returned a temporary server error for model "
+            f"{resolved.model!r} (HTTP {_status_of(exc)}). The service was "
+            f"unavailable or overloaded; this is not a configuration or "
+            f"model-name problem. Nothing was retried and no other model was "
+            f"tried; run the job again later."
+        ) from None
+    except genai_errors.APIError as exc:
+        # Status codes outside the 4xx/5xx ranges (rare gateway/proxy cases).
+        # Translated here so no raw SDK error can leak into a job error string.
         raise GeminiRequestError(
-            f"Gemini returned a server error for model {resolved.model!r}. "
-            f"This is temporary; retry manually later. (status={_status_of(exc)})"
+            f"Gemini request failed (HTTP {_status_of(exc)}). See the Gemini "
+            f"API error reference for this status code. Nothing was retried."
         ) from None
 
+    # ``response.text`` happily returns truncated text, so a reply that hit the
+    # output cap must be rejected before anything tries to parse it.
+    _raise_if_truncated(response, resolved.model)
     return _extract_text(response)
 
 
@@ -235,6 +297,29 @@ def _status_of(exc: BaseException) -> int:
     return -1
 
 
+def _finish_reason(response: object) -> str | None:
+    """Best-effort extraction of the first candidate's finish reason name."""
+    candidates = getattr(response, "candidates", None) or ()
+    if not candidates:
+        return None
+    reason = getattr(candidates[0], "finish_reason", None)
+    if reason is None:
+        return None
+    return getattr(reason, "name", None) or str(reason)
+
+
+def _raise_if_truncated(response: object, model: str) -> None:
+    """Fail loudly when the model stopped because it ran out of output tokens."""
+    if _finish_reason(response) != "MAX_TOKENS":
+        return
+    raise GeminiResponseTruncatedError(
+        f"The response from model {model!r} was cut off at the output-token "
+        "limit before it finished, so it is incomplete and cannot be trusted. "
+        "Ask for a shorter response or raise max_output_tokens, then run again. "
+        "No automatic retry and no model fallback is performed."
+    )
+
+
 def _extract_text(response: object) -> str:
     """Pull plain text out of a GenerateContentResponse.
 
@@ -244,8 +329,10 @@ def _extract_text(response: object) -> str:
     """
     text = getattr(response, "text", None)
     if text is None or not str(text).strip():
+        reason = _finish_reason(response)
+        detail = f" (finish reason: {reason})" if reason else ""
         raise GeminiRequestError(
-            "Gemini returned no text for this prompt (it may have been blocked "
-            "by a safety filter). No retry is performed."
+            f"Gemini returned no text for this prompt{detail}. It may have been "
+            "blocked by a safety filter. No retry is performed."
         )
     return str(text).strip()

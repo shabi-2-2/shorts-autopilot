@@ -32,6 +32,7 @@ from app.services.gemini_client import (  # noqa: E402
     GeminiModelUnavailableError,
     GeminiQuotaError,
     GeminiRequestError,
+    GeminiServerError,
     generate_short_text,
     load_dotenv_if_present,
     resolve_settings,
@@ -68,6 +69,9 @@ def main(argv: list[str]) -> int:
         return 2
     except GeminiModelUnavailableError as exc:
         print(f"[model error] {exc}", file=sys.stderr)
+        return 2
+    except GeminiServerError as exc:
+        print(f"[server error] {exc}", file=sys.stderr)
         return 2
     except GeminiRequestError as exc:
         print(f"[request error] {exc}", file=sys.stderr)

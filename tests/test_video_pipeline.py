@@ -2,14 +2,26 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from app.config import AppPaths
-from app.services.edit_planner import ClipPlan, EditPlan, EditPlanValidationError
+from app.services.edit_planner import (
+    ClipPlan,
+    EditPlan,
+    EditPlanValidationError,
+    plan_edits,
+)
+from app.services.gemini_client import GeminiSettings
 from app.services.media import MediaInfo
-from app.services.renderer import CaptionCue, RenderResult
+from app.services.renderer import (
+    CaptionBurnUnsupportedError,
+    CaptionCue,
+    RenderOptions,
+    RenderResult,
+)
 from app.services.transcription import TranscriptSegment, TranscriptionResult
 from app.services.video_pipeline import (
     STAGE_DONE,
@@ -281,3 +293,169 @@ def test_run_job_unknown_job_raises(tmp_path: Path) -> None:
 
 def test_module_level_job_store_is_shared() -> None:
     assert isinstance(JOB_STORE, JobStore)
+
+
+# --- caption burn-in plumbing --------------------------------------------
+
+
+def test_execute_pipeline_forwards_burn_captions_to_renderer(tmp_path: Path) -> None:
+    """burn_captions must reach the renderer even when RenderOptions omits it."""
+    src = _source(tmp_path)
+    captured: dict = {}
+
+    def render(source, start, end, output, options=None, caption_cues=None, source_info=None):
+        captured["burn"] = options.burn_captions
+        captured["cues"] = list(caption_cues or [])
+        out = Path(output)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"clip")
+        srt = out.with_suffix(".srt")
+        srt.write_text("1\n00:00:00,000 --> 00:00:01,000\nx\n", encoding="utf-8")
+        return RenderResult(
+            output_path=out,
+            caption_path=srt,
+            width=1080,
+            height=1920,
+            duration=end - start,
+            captions_burned=options.burn_captions,
+        )
+
+    hooks = replace(_hooks(tmp_path), render=render)
+    result = execute_pipeline(
+        "job-burn",
+        src,
+        paths=_paths(tmp_path),
+        hooks=hooks,
+        # Route-like input: RenderOptions without burn_captions + the flag.
+        render_options=RenderOptions(strategy="crop"),
+        burn_captions=True,
+    )
+
+    assert captured["burn"] is True
+    # Clip-relative cues reach the renderer and start at 0.0 for the clip.
+    assert captured["cues"]
+    assert captured["cues"][0].start == 0.0
+    assert result.clips[0].caption_path is not None
+
+
+def test_run_job_records_caption_burn_failure(tmp_path: Path) -> None:
+    """A caption burn failure fails the job with an actionable error."""
+    src = _source(tmp_path)
+    store = JobStore()
+    job = store.create("clip.mp4", src)
+
+    record = run_job(
+        job.id,
+        paths=_paths(tmp_path),
+        store=store,
+        hooks=_hooks(
+            tmp_path,
+            render_error=CaptionBurnUnsupportedError(
+                "This ffmpeg build has no 'subtitles' filter (libass missing)"
+            ),
+        ),
+        burn_captions=True,
+    )
+
+    assert record.status == STATUS_FAILED
+    assert record.stage == STAGE_RENDERING
+    assert "libass" in (record.error or "")
+
+
+# --- edit-planning failures ----------------------------------------------
+
+
+class _TruncatingGeminiClient:
+    """Real planner, fake transport: Gemini stops at the output-token cap."""
+
+    class _Models:
+        def generate_content(self, **kwargs):
+            from google.genai import types
+
+            class _Response:
+                text = '{"clips": [{"start": 1.0, "end": 9.0'
+                candidates = [
+                    type("_Candidate", (), {"finish_reason": types.FinishReason.MAX_TOKENS})()
+                ]
+
+            return _Response()
+
+    models = _Models()
+
+
+def test_run_job_records_truncated_plan_response(tmp_path: Path) -> None:
+    """A truncated Gemini reply fails planning with a specific error.
+
+    Regression test for the real failure: a plan JSON cut off by the output
+    token cap used to surface as the generic "not valid JSON".
+    """
+    src = _source(tmp_path)
+    store = JobStore()
+    job = store.create("clip.mp4", src)
+    hooks = replace(_hooks(tmp_path), plan=plan_edits)
+
+    record = run_job(
+        job.id,
+        paths=_paths(tmp_path),
+        store=store,
+        hooks=hooks,
+        gemini_settings=GeminiSettings(
+            api_key="test-key-not-real", model="gemini-2.0-flash"
+        ),
+        gemini_client=_TruncatingGeminiClient(),
+    )
+
+    assert record.status == STATUS_FAILED
+    assert record.stage == STAGE_PLANNING
+    error = record.error or ""
+    assert "output-token" in error
+    assert "not valid JSON" not in error
+
+
+class _UnavailableGeminiClient:
+    """Real planner, fake transport: Gemini answers 503 Service Unavailable."""
+
+    class _Models:
+        def generate_content(self, **kwargs):
+            from google.genai import errors as genai_errors
+
+            raise genai_errors.ServerError(
+                503,
+                {
+                    "error": {
+                        "code": 503,
+                        "message": "The model is overloaded. Please try again later.",
+                        "status": "UNAVAILABLE",
+                    }
+                },
+            )
+
+    models = _Models()
+
+
+def test_run_job_records_503_as_a_planning_failure(tmp_path: Path) -> None:
+    """A 503 fails planning with an accurate, non-misleading error."""
+    src = _source(tmp_path)
+    store = JobStore()
+    job = store.create("clip.mp4", src)
+    hooks = replace(_hooks(tmp_path), plan=plan_edits)
+
+    record = run_job(
+        job.id,
+        paths=_paths(tmp_path),
+        store=store,
+        hooks=hooks,
+        gemini_settings=GeminiSettings(
+            api_key="test-key-not-real", model="gemini-3.5-flash"
+        ),
+        gemini_client=_UnavailableGeminiClient(),
+    )
+
+    assert record.status == STATUS_FAILED
+    assert record.stage == STAGE_PLANNING
+    error = record.error or ""
+    assert "503" in error
+    assert "temporary" in error
+    # The message must not imply a model-name or configuration problem.
+    assert "not found" not in error.lower()
+    assert "allowlist" not in error.lower()
