@@ -1,7 +1,8 @@
 # Shorts Autopilot — runtime + test dependencies.
 # Pinned to the exact versions resolved during setup.
 # Phase 1 adds the official Gemini SDK and dotenv loading only.
-# Gmail / YouTube SDKs arrive in later phases.
+# Phase 4 sends approval email with the standard library (smtplib/email), so no
+# new dependency is added. Gmail / YouTube SDKs arrive in later phases.
 
 fastapi==0.143.3
 uvicorn==0.54.0

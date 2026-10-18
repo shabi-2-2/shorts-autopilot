@@ -15,6 +15,7 @@ from __future__ import annotations
 import concurrent.futures
 from pathlib import Path
 import sqlite3
+import threading
 import time
 
 import pytest
@@ -310,6 +311,115 @@ def test_in_memory_mode_shared_across_connections() -> None:
     assert store.get(job.id) is not None
     assert store.get(job.id).source_name == "mem.mp4"
     store.close()
+
+
+# --- in-memory database isolation (Phase 4 finalization) ----------------------
+
+
+def test_in_memory_stores_have_isolated_databases() -> None:
+    """Two simultaneously-live in-memory stores must not share data."""
+    store_a = JobStore(db_path=":memory:")
+    store_b = JobStore(db_path=":memory:")
+
+    job_a = store_a.create("a.mp4", "/path/a.mp4")
+    job_b = store_b.create("b.mp4", "/path/b.mp4")
+
+    assert [j.id for j in store_a.all()] == [job_a.id]
+    assert [j.id for j in store_b.all()] == [job_b.id]
+    assert store_a.get(job_b.id) is None
+    assert store_b.get(job_a.id) is None
+
+    store_a.close()
+    store_b.close()
+
+
+def test_mutating_one_in_memory_store_does_not_affect_another() -> None:
+    """Writes in one in-memory store must be invisible to another."""
+    store_a = JobStore(db_path=":memory:")
+    store_b = JobStore(db_path=":memory:")
+
+    job = store_a.create("a.mp4", "/path/a.mp4")
+    store_a.update(job.id, status=STATUS_SUCCEEDED, stage=STAGE_DONE)
+
+    assert store_a.get(job.id).status == STATUS_SUCCEEDED
+    assert store_b.get(job.id) is None
+    assert store_b.all() == []
+    # A store with no rows of its own has nothing to recover.
+    assert store_b.recover_interrupted_jobs() == []
+
+    store_a.close()
+    store_b.close()
+
+
+def test_dropping_in_memory_store_releases_its_database() -> None:
+    """Dropping an in-memory store must release its database.
+
+    No ``gc.collect()`` is forced: a store that goes out of scope must release
+    its connections immediately, otherwise a named in-memory database lingers
+    and a later store whose ``id`` is recycled can attach to stale data.
+    """
+    store = JobStore(db_path=":memory:")
+    store.create("a.mp4", "/path/a.mp4")
+    uri = store._mem_uri
+
+    del store
+
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("SELECT id FROM jobs").fetchone()
+    finally:
+        conn.close()
+
+
+def test_single_in_memory_store_shares_state_across_threads() -> None:
+    """One in-memory store must still share its database across its connections."""
+    store = JobStore(db_path=":memory:")
+    job = store.create("mem.mp4", "/path/mem.mp4")
+
+    results: list[bool] = []
+
+    def worker() -> None:
+        results.append(store.get(job.id) is not None)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert results == [True, True, True, True]
+    store.close()
+
+
+def test_sequential_in_memory_stores_never_inherit_data() -> None:
+    """Creating many in-memory stores in turn must never leak data between them.
+
+    Each store is dropped without an explicit ``close()`` so that finalization
+    (not a manual close) is what has to keep them isolated.
+    """
+    for index in range(60):
+        store = JobStore(db_path=":memory:")
+        assert store.all() == []
+        job = store.create(f"clip_{index}.mp4", f"/path/clip_{index}.mp4")
+        assert [j.id for j in store.all()] == [job.id]
+
+
+def test_in_memory_close_releases_database_and_is_idempotent() -> None:
+    """An explicit close releases the database and may be called repeatedly."""
+    store = JobStore(db_path=":memory:")
+    store.create("a.mp4", "/path/a.mp4")
+    uri = store._mem_uri
+
+    store.close()
+    store.close()  # must not raise
+
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("SELECT id FROM jobs").fetchone()
+    finally:
+        conn.close()
 
 
 def test_api_compatibility_after_store_recreation(tmp_path: Path, monkeypatch) -> None:

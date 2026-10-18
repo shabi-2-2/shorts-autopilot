@@ -4,9 +4,11 @@ Coordinates local transcription, Gemini edit planning, and FFmpeg rendering.
 Intermediate artifacts (extracted audio, transcript JSON, plan JSON, rendered
 clips, SRT sidecars) are written under an ignored local data directory.
 
-This phase never uploads a video and never sends email. The only outbound
-network traffic is the small transcript/metadata text sent to Gemini by the
-edit planner.
+This module never uploads a video anywhere. The only outbound traffic is the
+small transcript/metadata text (and, when explicitly opted into, a few
+downscaled stills) sent to Gemini by the edit planner, plus a single approval
+email per rendered clip when the Phase 4 approval workflow is enabled. The
+approval workflow is off by default, so an unconfigured install sends nothing.
 """
 
 from __future__ import annotations
@@ -23,6 +25,20 @@ from pathlib import Path
 from typing import Any, Callable
 
 from app.config import AppPaths, resolve_paths
+from app.services.approvals import (
+    DECISION_APPROVED,
+    DECISION_PENDING,
+    DECISION_REJECTED,
+    EMAIL_PENDING,
+    OUTCOME_ALREADY_DECIDED,
+    OUTCOME_EXPIRED,
+    OUTCOME_INVALID,
+    OUTCOME_OK,
+    OUTCOME_USED,
+    ClipApproval,
+    DecisionResult,
+    notify_job,
+)
 from app.services.edit_planner import EditPlan, plan_edits
 from app.services.frame_sampler import MAX_FRAMES_PER_CLIP, MAX_FRAMES_PER_JOB
 from app.services.framing import ClipFraming, CropGeometry
@@ -179,7 +195,15 @@ class JobStore:
 
         self._anchor_conn: sqlite3.Connection | None = None
         if self._db_path == ":memory:":
-            self._mem_uri = f"file:mem_{id(self)}?mode=memory&cache=shared"
+            # A shared-cache in-memory database needs a unique name so its
+            # connections (one anchor plus one per thread) all resolve to the
+            # same private database. The name must NOT be derived from id(self):
+            # CPython recycles object ids, and a named in-memory database can
+            # outlive the store that created it, so a recycled id would let a
+            # brand-new store silently attach to a stale database. A random name
+            # makes that impossible while keeping a single store's connections
+            # shared.
+            self._mem_uri = f"file:mem_{uuid.uuid4().hex}?mode=memory&cache=shared"
             self._anchor_conn = sqlite3.connect(self._mem_uri, uri=True, timeout=10.0)
 
         self._init_db()
@@ -265,6 +289,39 @@ class JobStore:
                 )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at);"
+                )
+                # Phase 4: per-clip human approval records. Additive and
+                # independent of the job lifecycle above, so existing databases
+                # and jobs are untouched. Only the token *hash* is stored.
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS clip_approvals (
+                        job_id TEXT NOT NULL,
+                        clip_index INTEGER NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        email_status TEXT NOT NULL DEFAULT 'pending',
+                        email_error TEXT,
+                        email_sent_at REAL,
+                        message_id TEXT,
+                        token_hash TEXT NOT NULL,
+                        token_expires_at REAL NOT NULL,
+                        token_used_at REAL,
+                        token_issued_at REAL NOT NULL,
+                        decided_at REAL,
+                        decided_by TEXT,
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL,
+                        PRIMARY KEY (job_id, clip_index)
+                    );
+                    """
+                )
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_clip_approvals_token "
+                    "ON clip_approvals(token_hash);"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_clip_approvals_job "
+                    "ON clip_approvals(job_id);"
                 )
         except sqlite3.DatabaseError as exc:
             raise JobStoreCorruptError(
@@ -502,6 +559,291 @@ class JobStore:
 
         return recovered
 
+    # --- Phase 4: approval persistence ------------------------------------
+    #
+    # Approval is deliberately a separate table and a separate dimension: it
+    # never mutates ``jobs`` and never changes the job lifecycle. This keeps
+    # every existing job row and artifact byte-compatible.
+
+    _APPROVAL_COLUMNS = (
+        "job_id, clip_index, status, email_status, email_error, email_sent_at, "
+        "message_id, token_hash, token_expires_at, token_used_at, token_issued_at, "
+        "decided_at, decided_by, created_at, updated_at"
+    )
+
+    @staticmethod
+    def _row_to_approval(row: sqlite3.Row) -> ClipApproval:
+        return ClipApproval(
+            job_id=row["job_id"],
+            clip_index=int(row["clip_index"]),
+            status=row["status"],
+            email_status=row["email_status"],
+            email_error=row["email_error"],
+            email_sent_at=row["email_sent_at"],
+            message_id=row["message_id"],
+            token_hash=row["token_hash"],
+            token_expires_at=row["token_expires_at"],
+            token_used_at=row["token_used_at"],
+            token_issued_at=row["token_issued_at"],
+            decided_at=row["decided_at"],
+            decided_by=row["decided_by"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def create_pending_approval(
+        self,
+        job_id: str,
+        clip_index: int,
+        *,
+        token_hash: str,
+        token_expires_at: float,
+        token_issued_at: float,
+        now: float | None = None,
+    ) -> ClipApproval:
+        """Insert a fresh pending approval row and return it."""
+        moment = time.time() if now is None else now
+        conn = self._get_connection()
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO clip_approvals (
+                        job_id, clip_index, status, email_status, email_error,
+                        email_sent_at, message_id, token_hash, token_expires_at,
+                        token_used_at, token_issued_at, decided_at, decided_by,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        job_id,
+                        int(clip_index),
+                        DECISION_PENDING,
+                        EMAIL_PENDING,
+                        None,
+                        None,
+                        None,
+                        token_hash,
+                        token_expires_at,
+                        None,
+                        token_issued_at,
+                        None,
+                        None,
+                        moment,
+                        moment,
+                    ),
+                )
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreError(
+                f"Failed to create approval for job {job_id} clip {clip_index}: {exc}"
+            ) from exc
+
+        approval = self.get_approval(job_id, int(clip_index))
+        if approval is None:
+            raise JobStoreError(
+                f"Approval row for job {job_id} clip {clip_index} vanished after insert"
+            )
+        return approval
+
+    def get_approval(self, job_id: str, clip_index: int) -> ClipApproval | None:
+        conn = self._get_connection()
+        try:
+            row = conn.execute(
+                f"SELECT {self._APPROVAL_COLUMNS} FROM clip_approvals "
+                "WHERE job_id = ? AND clip_index = ?;",
+                (job_id, int(clip_index)),
+            ).fetchone()
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreError(
+                f"Failed to read approval for job {job_id}: {exc}"
+            ) from exc
+        return self._row_to_approval(row) if row is not None else None
+
+    def find_approval_by_token(self, token_hash: str) -> ClipApproval | None:
+        """Look up an approval by token hash. An unknown hash returns ``None``."""
+        conn = self._get_connection()
+        try:
+            row = conn.execute(
+                f"SELECT {self._APPROVAL_COLUMNS} FROM clip_approvals "
+                "WHERE token_hash = ?;",
+                (token_hash,),
+            ).fetchone()
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreError(f"Failed to look up approval token: {exc}") from exc
+        return self._row_to_approval(row) if row is not None else None
+
+    def list_approvals(self, job_id: str) -> list[ClipApproval]:
+        conn = self._get_connection()
+        try:
+            rows = conn.execute(
+                f"SELECT {self._APPROVAL_COLUMNS} FROM clip_approvals "
+                "WHERE job_id = ? ORDER BY clip_index ASC;",
+                (job_id,),
+            ).fetchall()
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreError(
+                f"Failed to list approvals for job {job_id}: {exc}"
+            ) from exc
+        return [self._row_to_approval(row) for row in rows]
+
+    def rotate_approval_token(
+        self,
+        job_id: str,
+        clip_index: int,
+        *,
+        token_hash: str,
+        token_expires_at: float,
+        token_issued_at: float,
+        now: float | None = None,
+    ) -> ClipApproval:
+        """Replace a pending row's token, invalidating the previous link."""
+        moment = time.time() if now is None else now
+        conn = self._get_connection()
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    UPDATE clip_approvals
+                    SET token_hash = ?, token_expires_at = ?, token_issued_at = ?,
+                        token_used_at = NULL, email_status = ?, email_error = NULL,
+                        updated_at = ?
+                    WHERE job_id = ? AND clip_index = ?;
+                    """,
+                    (
+                        token_hash,
+                        token_expires_at,
+                        token_issued_at,
+                        EMAIL_PENDING,
+                        moment,
+                        job_id,
+                        int(clip_index),
+                    ),
+                )
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreError(
+                f"Failed to rotate approval token for job {job_id}: {exc}"
+            ) from exc
+
+        approval = self.get_approval(job_id, int(clip_index))
+        if approval is None:
+            raise KeyError(f"Unknown approval: {job_id}/{clip_index}")
+        return approval
+
+    def record_email_result(
+        self,
+        job_id: str,
+        clip_index: int,
+        *,
+        email_status: str,
+        error: str | None,
+        message_id: str | None,
+        sent_at: float | None,
+        now: float | None = None,
+    ) -> None:
+        """Record delivery success/failure without touching the decision state."""
+        moment = time.time() if now is None else now
+        conn = self._get_connection()
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    UPDATE clip_approvals
+                    SET email_status = ?, email_error = ?, message_id = ?,
+                        email_sent_at = ?, updated_at = ?
+                    WHERE job_id = ? AND clip_index = ?;
+                    """,
+                    (
+                        email_status,
+                        error,
+                        message_id,
+                        sent_at,
+                        moment,
+                        job_id,
+                        int(clip_index),
+                    ),
+                )
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreError(
+                f"Failed to record email result for job {job_id}: {exc}"
+            ) from exc
+
+    def decide_approval(
+        self,
+        token_hash: str,
+        *,
+        decision: str,
+        decided_by: str = "email",
+        now: float | None = None,
+    ) -> DecisionResult:
+        """Apply an approve/reject decision atomically, then classify.
+
+        The decision point is a single conditional ``UPDATE``. Exactly one
+        concurrent caller can move a row out of ``pending``; every other caller
+        (duplicate click, replay, conflicting decision) observes the winner and
+        changes nothing.
+        """
+        if decision not in (DECISION_APPROVED, DECISION_REJECTED):
+            raise ValueError(f"Unsupported decision: {decision!r}")
+
+        moment = time.time() if now is None else now
+        conn = self._get_connection()
+        try:
+            with conn:
+                cursor = conn.execute(
+                    """
+                    UPDATE clip_approvals
+                    SET status = ?, decided_at = ?, decided_by = ?,
+                        token_used_at = ?, updated_at = ?
+                    WHERE token_hash = ?
+                      AND status = ?
+                      AND token_used_at IS NULL
+                      AND token_expires_at > ?;
+                    """,
+                    (
+                        decision,
+                        moment,
+                        decided_by,
+                        moment,
+                        moment,
+                        token_hash,
+                        DECISION_PENDING,
+                        moment,
+                    ),
+                )
+                changed = cursor.rowcount
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreError(f"Failed to apply approval decision: {exc}") from exc
+
+        approval = self.find_approval_by_token(token_hash)
+
+        if changed == 1:
+            verb = "approved" if decision == DECISION_APPROVED else "rejected"
+            return DecisionResult(OUTCOME_OK, approval, f"Clip {verb}.")
+
+        if approval is None:
+            return DecisionResult(
+                OUTCOME_INVALID, None, "Unknown or superseded approval link."
+            )
+        if approval.token_used_at is not None:
+            return DecisionResult(
+                OUTCOME_USED, approval, "This approval link has already been used."
+            )
+        if approval.status != DECISION_PENDING:
+            return DecisionResult(
+                OUTCOME_ALREADY_DECIDED,
+                approval,
+                f"This clip was already {approval.status}.",
+            )
+        if approval.token_expires_at <= moment:
+            return DecisionResult(
+                OUTCOME_EXPIRED, approval, "This approval link has expired."
+            )
+        return DecisionResult(
+            OUTCOME_ALREADY_DECIDED,
+            approval,
+            "This approval link is no longer valid.",
+        )
+
     def close(self) -> None:
         """Close connections associated with this store."""
         with self._lock:
@@ -518,6 +860,20 @@ class JobStore:
                     pass
                 self._anchor_conn = None
         self._local.conn = None
+
+    def __del__(self) -> None:
+        """Best-effort cleanup so a dropped store releases its database.
+
+        ``close()`` is idempotent, so an explicit close followed by
+        finalization is safe. A store may be finalized without ever being
+        closed (e.g. a local variable going out of scope), and for an in-memory
+        store that is what releases the shared-cache database instead of letting
+        it linger for the life of the process.
+        """
+        try:
+            self.close()
+        except Exception:  # noqa: BLE001 - finalizers must never raise
+            pass
 
 
 # Process-wide store shared by the API layer. The instance is stashed on the
@@ -792,10 +1148,17 @@ def run_job(
     whisper_config: WhisperConfig | None = None,
     gemini_settings: Any | None = None,
     gemini_client: Any | None = None,
+    notifier: Callable[..., Any] | None = None,
 ) -> JobRecord:
     """Execute a queued job, recording success or a actionable failure.
 
     ``burn_captions`` defaults to on, matching :func:`execute_pipeline`.
+
+    ``notifier`` is the Phase 4 approval-email hook, called best-effort once a
+    job succeeds. It defaults to the real, opt-in implementation
+    (:func:`app.services.approvals.notify_job`), which is a no-op unless
+    approval is enabled in the environment. Tests inject a fake here so no
+    email is ever sent.
 
     Never raises: failures are captured in the JobRecord so the API can report
     them. This is the function handed to the background task runner.
@@ -836,7 +1199,7 @@ def run_job(
             error=f"Unexpected error: {exc}",
         )
 
-    return store.update(
+    record = store.update(
         job_id,
         status=STATUS_SUCCEEDED,
         stage=STAGE_DONE,
@@ -861,6 +1224,27 @@ def run_job(
             for clip in result.clips
         ],
     )
+
+    # Phase 4: make the clips eligible for human review. Best-effort: a
+    # delivery or configuration problem must never turn a completed job into a
+    # failed one, and nothing is ever marked as emailed when it was not.
+    _notify_approvals(store, record, notifier)
+    return record
+
+
+def _notify_approvals(
+    store: JobStore, record: JobRecord, notifier: Callable[..., Any] | None
+) -> None:
+    """Run the approval notifier, swallowing every failure."""
+    if record.status != STATUS_SUCCEEDED:
+        return
+    fn = notifier or notify_job
+    try:
+        fn(record, store=store)
+    except Exception as exc:  # noqa: BLE001 - approval must never fail a job
+        logger.warning(
+            "Approval notification failed for job %s: %s", record.id, exc
+        )
 
 
 def _transcript_to_dict(transcript: TranscriptionResult) -> dict[str, Any]:

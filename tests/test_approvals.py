@@ -1,0 +1,682 @@
+"""Phase 4: human approval workflow tests.
+
+Covers token lifecycle (valid/invalid/expired/reused), idempotency, conflicting
+concurrent decisions, persistence across restart, email-delivery failure
+visibility and recovery, the opt-in default, the HTTP surface, and the guarantee
+that no approval state is fabricated when email cannot be delivered.
+
+No test ever contacts an SMTP server: the transport is always a fake.
+"""
+
+from __future__ import annotations
+
+import re
+import threading
+import time
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import ENV_DATA_DIR
+from app.main import app
+from app.services import approvals, video_pipeline
+from app.services.video_pipeline import JobRecord, JobStore
+
+_URL_RE = re.compile(r"https?://\S+/videos/approvals/([A-Za-z0-9_\-]+)")
+
+
+# --- helpers -------------------------------------------------------------------
+
+
+class FakeSender:
+    """Records messages; can be told to fail the first N attempts."""
+
+    def __init__(self, fail_times: int = 0) -> None:
+        self.fail_times = fail_times
+        self.attempts = 0
+        self.sent: list[object] = []
+
+    def send(self, message) -> str:
+        self.attempts += 1
+        if self.attempts <= self.fail_times:
+            raise RuntimeError("smtp boom")
+        self.sent.append(message)
+        return f"<msg-{self.attempts}@test>"
+
+
+def _config(**overrides) -> approvals.ApprovalConfig:
+    base = {
+        "enabled": True,
+        "token_ttl_seconds": 3600,
+        "public_base_url": "http://testserver",
+        "email_from": "automation@example.com",
+        "email_to": "reviewer@example.com",
+        "smtp_host": "smtp.example.com",
+        "smtp_port": 587,
+        "smtp_username": "automation@example.com",
+        "smtp_password": "hunter2",
+        "smtp_security": "starttls",
+    }
+    base.update(overrides)
+    return approvals.ApprovalConfig(**base)  # type: ignore[arg-type]
+
+
+def _clip(tmp_path: Path, index: int, *, exists: bool = True) -> dict:
+    out = tmp_path / f"clip_{index:02d}.mp4"
+    if exists:
+        out.write_bytes(b"clip-bytes")
+    return {
+        "index": index,
+        "start": 0.0,
+        "end": 5.0,
+        "title": f"Title {index}",
+        "hook": f"Hook {index}",
+        "rationale": "Because it is good.",
+        "caption": "Hello world",
+        "output": str(out),
+    }
+
+
+def _job(clips: list[dict]) -> JobRecord:
+    return JobRecord(
+        id="job-1",
+        source_name="clip.mp4",
+        source_path="/incoming/clip.mp4",
+        status="succeeded",
+        stage="done",
+        clips=clips,
+    )
+
+
+def _plain_text(message) -> str:
+    return message.get_body(preferencelist=("plain",)).get_content()
+
+
+def _email_token(message) -> str:
+    match = _URL_RE.search(_plain_text(message))
+    assert match is not None, _plain_text(message)
+    return match.group(1)
+
+
+def _store(tmp_path: Path) -> JobStore:
+    """A fresh, isolated SQLite database for one test.
+
+    A file DB is used instead of ``":memory:"`` because the store keys its
+    shared in-memory cache by ``id(self)``, which Python can recycle between
+    tests and thereby leak rows across them.
+    """
+    return JobStore(str(tmp_path / "jobs.db"))
+
+
+def _seed_pending(store: JobStore, job_id: str, index: int, *, ttl: float = 3600.0):
+    token = approvals.mint_token()
+    store.create_pending_approval(
+        job_id,
+        index,
+        token_hash=approvals.hash_token(token),
+        token_expires_at=time.time() + ttl,
+        token_issued_at=time.time(),
+    )
+    return token
+
+
+# --- notification --------------------------------------------------------------
+
+
+def test_disabled_by_default_is_a_noop(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    job = _job([_clip(tmp_path, 0)])
+    sender = FakeSender()
+
+    result = approvals.notify_job(
+        job, store=store, config=_config(enabled=False), sender=sender
+    )
+
+    assert result.enabled is False
+    assert sender.attempts == 0
+    assert store.list_approvals("job-1") == []
+
+
+def test_notify_creates_rows_and_sends_one_email_per_reviewable_clip(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path)
+    job = _job([_clip(tmp_path, 0), _clip(tmp_path, 1)])
+    sender = FakeSender()
+
+    result = approvals.notify_job(
+        job, store=store, config=_config(), sender=sender
+    )
+
+    assert (result.enabled, result.created, result.sent, result.failed) == (
+        True,
+        2,
+        2,
+        0,
+    )
+    rows = store.list_approvals("job-1")
+    assert [r.clip_index for r in rows] == [0, 1]
+    assert all(r.status == approvals.DECISION_PENDING for r in rows)
+    assert all(r.email_status == approvals.EMAIL_SENT for r in rows)
+    assert len(sender.sent) == 2
+
+    # Only the hash is stored; the raw token is not in the persisted record.
+    for row, message in zip(rows, sender.sent):
+        token = _email_token(message)
+        assert row.token_hash == approvals.hash_token(token)
+        assert token != row.token_hash
+        assert row.message_id
+
+    # Metadata only: no local path leaks into the email.
+    body = _plain_text(sender.sent[0])
+    assert str(tmp_path) not in body
+    assert "clip_00.mp4" not in body
+
+
+def test_notify_skips_clips_with_no_rendered_file(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    job = _job([_clip(tmp_path, 0, exists=False)])
+    sender = FakeSender()
+
+    result = approvals.notify_job(job, store=store, config=_config(), sender=sender)
+
+    assert (result.created, result.sent, result.skipped) == (0, 0, 1)
+    assert store.list_approvals("job-1") == []
+
+
+def test_notify_is_idempotent_once_delivered(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    job = _job([_clip(tmp_path, 0)])
+    sender = FakeSender()
+
+    approvals.notify_job(job, store=store, config=_config(), sender=sender)
+    second = approvals.notify_job(job, store=store, config=_config(), sender=sender)
+
+    assert sender.attempts == 1
+    assert (second.created, second.sent) == (0, 0)
+    assert second.skipped == 1
+
+
+def test_email_failure_is_visible_and_not_marked_sent(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    job = _job([_clip(tmp_path, 0)])
+    sender = FakeSender(fail_times=10)
+
+    result = approvals.notify_job(job, store=store, config=_config(), sender=sender)
+
+    assert (result.sent, result.failed) == (0, 1)
+    row = store.get_approval("job-1", 0)
+    assert row is not None
+    assert row.email_status == approvals.EMAIL_FAILED
+    assert row.status == approvals.DECISION_PENDING
+    assert row.email_sent_at is None
+    assert row.message_id is None
+    assert "smtp boom" in (row.email_error or "")
+
+
+def test_failed_delivery_leaves_the_clip_pending_not_decided(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    job = _job([_clip(tmp_path, 0)])
+    failing = FakeSender(fail_times=1)
+
+    approvals.notify_job(job, store=store, config=_config(), sender=failing)
+
+    row = store.get_approval("job-1", 0)
+    assert row is not None
+    assert row.status == approvals.DECISION_PENDING
+    assert row.email_status == approvals.EMAIL_FAILED
+    # A failed delivery never fabricates a decision.
+    assert row.decided_at is None
+    assert row.token_used_at is None
+
+
+def test_resend_after_failure_rotates_token_and_sends(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    job = _job([_clip(tmp_path, 0)])
+    config = _config()
+
+    failing = FakeSender(fail_times=1)
+    approvals.notify_job(job, store=store, config=config, sender=failing)
+    assert store.get_approval("job-1", 0).email_status == approvals.EMAIL_FAILED
+    old_hash = store.get_approval("job-1", 0).token_hash
+
+    working = FakeSender()
+    result = approvals.notify_job(job, store=store, config=config, sender=working)
+
+    assert (result.sent, result.failed) == (1, 0)
+    row = store.get_approval("job-1", 0)
+    assert row.email_status == approvals.EMAIL_SENT
+    assert row.token_hash != old_hash  # the failed link was rotated away
+    assert store.find_approval_by_token(old_hash) is None
+
+    # The new, delivered token works.
+    token = _email_token(working.sent[0])
+    assert store.decide_approval(
+        approvals.hash_token(token), decision=approvals.DECISION_APPROVED
+    ).ok
+
+
+# --- decision lifecycle --------------------------------------------------------
+
+
+def test_approve_records_decision(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = _seed_pending(store, "job-1", 0)
+
+    result = store.decide_approval(
+        approvals.hash_token(token), decision=approvals.DECISION_APPROVED
+    )
+
+    assert result.ok
+    row = result.approval
+    assert row is not None
+    assert row.status == approvals.DECISION_APPROVED
+    assert row.decided_at is not None
+    assert row.decided_by == "email"
+    assert row.token_used_at is not None
+
+
+def test_reject_records_decision(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = _seed_pending(store, "job-1", 0)
+
+    result = store.decide_approval(
+        approvals.hash_token(token), decision=approvals.DECISION_REJECTED
+    )
+
+    assert result.ok
+    assert result.approval is not None
+    assert result.approval.status == approvals.DECISION_REJECTED
+
+
+def test_invalid_token_is_rejected(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    result = store.decide_approval(
+        approvals.hash_token("not-a-real-token"),
+        decision=approvals.DECISION_APPROVED,
+    )
+    assert result.outcome == approvals.OUTCOME_INVALID
+    assert result.approval is None
+
+
+def test_token_reuse_is_rejected_and_state_is_unchanged(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = _seed_pending(store, "job-1", 0)
+    h = approvals.hash_token(token)
+
+    first = store.decide_approval(h, decision=approvals.DECISION_APPROVED, now=100.0)
+    assert first.ok
+    decided_at = first.approval.decided_at
+
+    replay = store.decide_approval(h, decision=approvals.DECISION_APPROVED, now=200.0)
+
+    assert replay.outcome == approvals.OUTCOME_USED
+    row = store.get_approval("job-1", 0)
+    assert row.status == approvals.DECISION_APPROVED
+    assert row.decided_at == decided_at  # untouched by the replay
+
+
+def test_duplicate_request_does_not_change_state(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = _seed_pending(store, "job-1", 0)
+    h = approvals.hash_token(token)
+
+    store.decide_approval(h, decision=approvals.DECISION_REJECTED, now=100.0)
+    before = store.get_approval("job-1", 0)
+
+    again = store.decide_approval(h, decision=approvals.DECISION_REJECTED, now=150.0)
+
+    assert not again.ok
+    assert again.outcome in {
+        approvals.OUTCOME_USED,
+        approvals.OUTCOME_ALREADY_DECIDED,
+    }
+    after = store.get_approval("job-1", 0)
+    assert after.status == before.status
+    assert after.decided_at == before.decided_at
+
+
+def test_expired_token_is_rejected_and_stays_pending(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = _seed_pending(store, "job-1", 0, ttl=-10.0)
+
+    result = store.decide_approval(
+        approvals.hash_token(token), decision=approvals.DECISION_APPROVED
+    )
+
+    assert result.outcome == approvals.OUTCOME_EXPIRED
+    row = store.get_approval("job-1", 0)
+    assert row.status == approvals.DECISION_PENDING  # still reviewable after reissue
+    assert row.token_used_at is None
+
+
+def test_concurrent_conflicting_decisions_have_exactly_one_winner(
+    tmp_path: Path,
+) -> None:
+    store = JobStore(str(tmp_path / "jobs.db"))
+    token = _seed_pending(store, "job-c", 0)
+    h = approvals.hash_token(token)
+
+    decisions = [approvals.DECISION_APPROVED, approvals.DECISION_REJECTED] * 6
+    results: list[approvals.DecisionResult] = []
+    barrier = threading.Barrier(len(decisions))
+
+    def worker(decision: str) -> None:
+        barrier.wait()
+        results.append(store.decide_approval(h, decision=decision))
+
+    threads = [threading.Thread(target=worker, args=(d,)) for d in decisions]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    winners = [r for r in results if r.ok]
+    assert len(winners) == 1
+
+    final = store.get_approval("job-c", 0)
+    assert final is not None
+    assert final.status == winners[0].approval.status
+    assert final.status in (approvals.DECISION_APPROVED, approvals.DECISION_REJECTED)
+    for loser in (r for r in results if not r.ok):
+        assert loser.outcome in {
+            approvals.OUTCOME_USED,
+            approvals.OUTCOME_ALREADY_DECIDED,
+        }
+
+
+def test_decision_persists_across_restart(tmp_path: Path) -> None:
+    db = tmp_path / "jobs.db"
+    store = JobStore(str(db))
+    token = _seed_pending(store, "job-p", 0)
+    h = approvals.hash_token(token)
+    assert store.decide_approval(h, decision=approvals.DECISION_APPROVED).ok
+    store.close()
+
+    reopened = JobStore(str(db))
+    row = reopened.get_approval("job-p", 0)
+    assert row is not None
+    assert row.status == approvals.DECISION_APPROVED
+    assert row.token_used_at is not None
+    replay = reopened.decide_approval(h, decision=approvals.DECISION_REJECTED)
+    assert replay.outcome == approvals.OUTCOME_USED
+    reopened.close()
+
+
+# --- HTTP surface --------------------------------------------------------------
+
+
+@pytest.fixture()
+def api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(ENV_DATA_DIR, str(tmp_path / "data"))
+    monkeypatch.setenv(approvals.ENV_APPROVAL_ENABLED, "true")
+    store = JobStore(str(tmp_path / "jobs.db"))
+    monkeypatch.setattr(video_pipeline, "get_job_store", lambda: store)
+    return TestClient(app), store
+
+
+def _seed_job(store: JobStore, tmp_path: Path) -> tuple[str, str]:
+    source = tmp_path / "incoming" / "clip.mp4"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_bytes(b"video")
+    job = store.create("clip.mp4", source)
+    store.update(
+        job.id,
+        status="succeeded",
+        stage="done",
+        clips=[_clip(tmp_path, 0), _clip(tmp_path, 1)],
+    )
+    token = _seed_pending(store, job.id, 0)
+    return job.id, token
+
+
+def test_review_page_renders_actions(api, tmp_path: Path) -> None:
+    client, store = api
+    _, token = _seed_job(store, tmp_path)
+
+    response = client.get(f"/videos/approvals/{token}")
+
+    assert response.status_code == 200
+    assert "Approve" in response.text
+    assert "Reject" in response.text
+    assert f"/videos/approvals/{token}/approve" in response.text
+
+
+def test_review_page_unknown_token_is_404(api) -> None:
+    client, _ = api
+    response = client.get("/videos/approvals/nope-not-real")
+    assert response.status_code == 404
+
+
+def test_approve_via_api_then_replay_conflicts(api, tmp_path: Path) -> None:
+    client, store = api
+    job_id, token = _seed_job(store, tmp_path)
+
+    first = client.post(f"/videos/approvals/{token}/approve")
+    assert first.status_code == 200
+    assert store.get_approval(job_id, 0).status == approvals.DECISION_APPROVED
+
+    replay = client.post(f"/videos/approvals/{token}/approve")
+    assert replay.status_code == 409
+    # The replay changed nothing.
+    assert store.get_approval(job_id, 0).status == approvals.DECISION_APPROVED
+
+
+def test_reject_via_api(api, tmp_path: Path) -> None:
+    client, store = api
+    job_id, token = _seed_job(store, tmp_path)
+
+    response = client.post(f"/videos/approvals/{token}/reject")
+
+    assert response.status_code == 200
+    assert store.get_approval(job_id, 0).status == approvals.DECISION_REJECTED
+
+
+def test_expired_token_via_api_is_410(api, tmp_path: Path) -> None:
+    client, store = api
+    job_id, _ = _seed_job(store, tmp_path)
+    expired = approvals.mint_token()
+    store.create_pending_approval(
+        job_id,
+        1,
+        token_hash=approvals.hash_token(expired),
+        token_expires_at=time.time() - 5,
+        token_issued_at=time.time() - 100,
+    )
+
+    response = client.post(f"/videos/approvals/{expired}/approve")
+
+    assert response.status_code == 410
+    assert store.get_approval(job_id, 1).status == approvals.DECISION_PENDING
+
+
+def test_json_accept_returns_json_outcome(api, tmp_path: Path) -> None:
+    client, store = api
+    _, token = _seed_job(store, tmp_path)
+
+    response = client.post(
+        f"/videos/approvals/{token}/approve",
+        headers={"Accept": "application/json"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["outcome"] == approvals.OUTCOME_OK
+
+
+def test_job_status_exposes_approvals_without_secrets(api, tmp_path: Path) -> None:
+    client, store = api
+    job_id, _ = _seed_job(store, tmp_path)
+
+    body = client.get(f"/videos/jobs/{job_id}").json()
+
+    assert body["approvals"]
+    first = body["approvals"][0]
+    assert "token_hash" not in first
+    assert "token" not in first
+    assert first["status"] == approvals.DECISION_PENDING
+
+
+def test_notify_endpoint_reports_result(api, tmp_path: Path, monkeypatch) -> None:
+    client, store = api
+    job_id, _ = _seed_job(store, tmp_path)
+    monkeypatch.setattr(
+        approvals,
+        "notify_job",
+        lambda job, **kwargs: approvals.NotifyResult(enabled=True, sent=2),
+    )
+
+    response = client.post(f"/videos/jobs/{job_id}/approvals/notify")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "enabled": True,
+        "created": 0,
+        "sent": 2,
+        "failed": 0,
+        "skipped": 0,
+    }
+
+
+def test_notify_endpoint_unknown_job_is_404(api) -> None:
+    client, _ = api
+    response = client.post("/videos/jobs/missing/approvals/notify")
+    assert response.status_code == 404
+
+
+# --- pipeline integration ------------------------------------------------------
+
+
+def test_notify_approvals_helper_swallows_notifier_failure(tmp_path: Path) -> None:
+    def boom(job, **kwargs):
+        raise RuntimeError("smtp down")
+
+    record = JobRecord(
+        id="j", source_name="s", source_path="/x", status="succeeded", stage="done"
+    )
+
+    # Must not raise.
+    video_pipeline._notify_approvals(JobStore(":memory:"), record, boom)
+
+
+def test_notify_approvals_helper_skips_unfinished_jobs(tmp_path: Path) -> None:
+    called = []
+    record = JobRecord(
+        id="j", source_name="s", source_path="/x", status="failed", stage="probing"
+    )
+    video_pipeline._notify_approvals(
+        JobStore(":memory:"), record, lambda job, **kwargs: called.append(job.id)
+    )
+    assert called == []
+
+
+# --- safety guarantees ---------------------------------------------------------
+
+
+def test_approval_is_disabled_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With nothing configured, approval must be off."""
+    monkeypatch.delenv(approvals.ENV_APPROVAL_ENABLED, raising=False)
+    cfg = approvals.load_config()
+    assert cfg.enabled is False
+
+
+def test_get_review_link_never_decides_or_consumes_the_token(api, tmp_path: Path) -> None:
+    """Viewing the review page is safe: only an explicit POST may decide."""
+    client, store = api
+    job_id, token = _seed_job(store, tmp_path)
+
+    for _ in range(3):
+        assert client.get(f"/videos/approvals/{token}").status_code == 200
+
+    row = store.get_approval(job_id, 0)
+    assert row.status == approvals.DECISION_PENDING
+    assert row.token_used_at is None
+    assert row.decided_at is None
+
+    # The token is still usable: only the POST consumed it.
+    assert client.post(f"/videos/approvals/{token}/approve").status_code == 200
+    assert store.get_approval(job_id, 0).status == approvals.DECISION_APPROVED
+
+
+def test_approval_pages_do_not_leak_secrets_or_local_paths(
+    api, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, store = api
+    job_id, token = _seed_job(store, tmp_path)
+    token_hash = store.get_approval(job_id, 0).token_hash
+    monkeypatch.setenv(approvals.ENV_SMTP_PASSWORD, "super-secret-pw")
+
+    for response in (
+        client.get(f"/videos/approvals/{token}"),
+        client.post(f"/videos/approvals/{token}/approve"),
+    ):
+        body = response.text
+        assert token_hash not in body
+        assert "super-secret-pw" not in body
+        assert str(tmp_path) not in body
+
+
+def test_notify_skips_already_decided_clips_without_rotating(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path)
+    job = _job([_clip(tmp_path, 0)])
+    delivered = FakeSender()
+    approvals.notify_job(job, store=store, config=_config(), sender=delivered)
+    token = _email_token(delivered.sent[0])
+    store.decide_approval(
+        approvals.hash_token(token), decision=approvals.DECISION_APPROVED
+    )
+    before = store.get_approval("job-1", 0)
+
+    retry = FakeSender()
+    result = approvals.notify_job(job, store=store, config=_config(), sender=retry)
+
+    assert retry.attempts == 0
+    assert result.skipped == 1
+    after = store.get_approval("job-1", 0)
+    assert after.status == approvals.DECISION_APPROVED
+    assert after.token_hash == before.token_hash  # a decided clip is left alone
+
+
+def test_approval_records_are_separate_from_the_job_lifecycle(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    job = store.create("clip.mp4", tmp_path / "clip.mp4")
+    store.update(
+        job.id, status="succeeded", stage="done", clips=[_clip(tmp_path, 0)]
+    )
+    before = store.get(job.id)
+
+    sender = FakeSender()
+    approvals.notify_job(
+        store.get(job.id), store=store, config=_config(), sender=sender
+    )
+    token = _email_token(sender.sent[0])
+    store.decide_approval(
+        approvals.hash_token(token), decision=approvals.DECISION_REJECTED
+    )
+
+    after = store.get(job.id)
+    assert after.status == before.status == "succeeded"
+    assert after.stage == before.stage == "done"
+    assert after.clips == before.clips
+
+
+def test_api_surface_has_no_upload_oauth_or_scheduling_routes() -> None:
+    """Phase 4 must not add publishing, OAuth, upload, or scheduling surfaces."""
+    paths = set(app.openapi()["paths"])
+    assert paths == {
+        "/health",
+        "/videos/preview",
+        "/videos/jobs/{job_id}",
+        "/videos/jobs/{job_id}/approvals/notify",
+        "/videos/approvals/{token}",
+        "/videos/approvals/{token}/approve",
+        "/videos/approvals/{token}/reject",
+    }
+    for path in paths:
+        lowered = path.lower()
+        assert not any(
+            banned in lowered
+            for banned in ("upload", "oauth", "youtube", "publish", "schedule")
+        )

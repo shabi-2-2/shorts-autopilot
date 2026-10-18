@@ -3,6 +3,10 @@
 venv/
 env/
 
+# macOS Finder metadata
+.DS_Store
+**/.DS_Store
+
 # Python bytecode / caches
 __pycache__/
 *.py[cod]

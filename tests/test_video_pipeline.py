@@ -302,6 +302,70 @@ def test_run_job_unknown_job_raises(tmp_path: Path) -> None:
         run_job("missing", paths=_paths(tmp_path), store=store)
 
 
+def test_run_job_notifies_and_creates_no_approvals_by_default(tmp_path: Path) -> None:
+    src = _source(tmp_path)
+    store = JobStore()
+    job = store.create("clip.mp4", src)
+    seen: list[str] = []
+
+    def notifier(record, **kwargs):
+        seen.append(record.id)
+
+    record = run_job(
+        job.id,
+        paths=_paths(tmp_path),
+        store=store,
+        hooks=_hooks(tmp_path),
+        notifier=notifier,
+    )
+
+    assert record.status == STATUS_SUCCEEDED
+    assert seen == [job.id]
+    # Approval is off by default: not even a row is created.
+    assert store.list_approvals(job.id) == []
+
+
+def test_run_job_ignores_notifier_failure(tmp_path: Path) -> None:
+    src = _source(tmp_path)
+    store = JobStore()
+    job = store.create("clip.mp4", src)
+
+    def notifier(record, **kwargs):
+        raise RuntimeError("smtp down")
+
+    record = run_job(
+        job.id,
+        paths=_paths(tmp_path),
+        store=store,
+        hooks=_hooks(tmp_path),
+        notifier=notifier,
+    )
+
+    assert record.status == STATUS_SUCCEEDED
+    assert record.error is None
+
+
+def test_run_job_does_not_notify_failed_jobs(tmp_path: Path) -> None:
+    src = _source(tmp_path)
+    store = JobStore()
+    job = store.create("clip.mp4", src)
+    seen: list[str] = []
+
+    def notifier(record, **kwargs):
+        seen.append(record.id)
+
+    record = run_job(
+        job.id,
+        paths=_paths(tmp_path),
+        store=store,
+        hooks=_hooks(tmp_path, transcribe_error=RuntimeError("boom")),
+        notifier=notifier,
+    )
+
+    assert record.status == STATUS_FAILED
+    assert seen == []
+
+
 def test_module_level_job_store_is_shared() -> None:
     assert isinstance(JOB_STORE, JobStore)
 

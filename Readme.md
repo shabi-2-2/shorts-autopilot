@@ -125,7 +125,16 @@ MP4 with `ffmpeg`.
   escapes, unknown extensions, and missing files are rejected with `400`,
   `415`, or `404`). `strategy` is the fallback used only for clips the planner
   did not frame; see *Adaptive cropping* below.
-- `GET /videos/jobs/{job_id}` — inspect status, stage, errors, and artifacts.
+- `GET /videos/jobs/{job_id}` — inspect status, stage, errors, artifacts, and
+  (Phase 4) per-clip approval state. Approval fields contain no token and no
+  token hash.
+- `GET /videos/approvals/{token}` — the human-facing review page (Phase 4).
+  Safe and idempotent: viewing never consumes the token.
+- `POST /videos/approvals/{token}/approve` and `.../reject` — apply the decision
+  (Phase 4). Send `Accept: application/json` for a JSON response instead of the
+  HTML page.
+- `POST /videos/jobs/{job_id}/approvals/notify` — re-send approval emails for a
+  job's still-pending clips (the recovery path for a failed delivery).
 
 ### Required manual setup
 
@@ -244,16 +253,64 @@ subject-detection claim is made without it.
 
 Audio, full-resolution frames, and the source video itself are never uploaded.
 
+### Human approval (Phase 4)
+
+Phase 4 adds an **opt-in, zero-cost** human review step. It is a separate,
+per-clip dimension: it never changes the job lifecycle (a job is still
+`succeeded` when its clips render), it never uploads anything, and it is
+**off by default** (`APPROVAL_ENABLED=false`), so an unconfigured install
+behaves exactly like Phase 3.
+
+When enabled, a job that produces renderable clips:
+
+1. creates a `pending` approval record per clip (new `clip_approvals` table in
+   the same SQLite database — no change to the `jobs` table or existing rows),
+2. emails the reviewer a message with the clip's metadata and a review link,
+3. lets the reviewer Approve or Reject on a minimal page, and
+4. records that single decision in SQLite.
+
+**States.** A decision is `pending → approved | rejected` (terminal) and is
+independent of delivery, which is `pending → sent | failed`. A delivery failure
+records `email_status='failed'` with the error, leaves the decision `pending`,
+and is **never** silently reported as emailed or approved. Use
+`POST /videos/jobs/{job_id}/approvals/notify` to resend: it rotates to a fresh
+token and re-attempts only clips that are still pending.
+
+**Security.**
+
+- Tokens are 256 bits of `secrets` randomness; only the **SHA-256 hash** is
+  stored. The raw token appears only in the email and the review URL.
+- Tokens are **single-use** and expiring (default 72 h). The decision is a single
+  atomic conditional `UPDATE`, so a reused, expired, invalid, duplicated, or
+  conflicting (approve vs reject) request can never win twice. Replays and
+  concurrent losers change nothing and get `404`/`409`/`410`.
+- Emails contain clip metadata only — never local file paths, never the video.
+- Tokens, passwords, and authorization data are never logged or returned by the
+  API.
+- Tests never send email: the transport is injected.
+
+**Configuration** (see `.env.example`): `APPROVAL_ENABLED`,
+`APPROVAL_TOKEN_TTL_SECONDS`, `PUBLIC_BASE_URL`, `EMAIL_FROM` (defaults to
+`AUTOMATION_GMAIL_ADDRESS`), `EMAIL_TO`, `SMTP_HOST`, `SMTP_PORT`,
+`SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_SECURITY` (`starttls`/`ssl`/`none`).
+Delivery uses the Python standard library (`smtplib`); no new dependency and no
+paid service. Point it at a **dedicated automation mailbox** with an app
+password — never a personal Gmail account.
+
+This phase deliberately does **not** add YouTube OAuth, upload, scheduling, or
+any publishing behavior; approving a clip only records a decision.
+
 ## Project layout
 
 ```
 app/            FastAPI application package
   config.py       Local path configuration
   main.py         App + health endpoint
-  routers/videos.py   POST /videos/preview, GET /videos/jobs/{id}
+  routers/videos.py   POST /videos/preview, GET /videos/jobs/{id},
+                      approval review/approve/reject/notify routes
   services/       media, paths, transcription, edit_planner, framing,
                   frame_sampler, framing_planner, renderer, video_pipeline,
-                  gemini_client, gemini_models
+                  approvals, gemini_client, gemini_models
 scripts/        Manual diagnostics (Gemini)
 tests/          Pytest test suite
 data/incoming/  Source videos (git-ignored, you provide them)
