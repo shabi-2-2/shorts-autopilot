@@ -366,6 +366,101 @@ token, so two workers can never claim the same item.
 
 Invalid transitions return `409`; missing jobs/items `404`; bad timestamps `400`.
 
+### YouTube upload (Phase 6)
+
+Phase 6 connects the queue to the **official YouTube Data API v3** over OAuth 2.0
+and can upload one eligible, approved queue item at a time. It uses only the
+official API — no unofficial upload endpoints and no browser automation — and a
+single scope, `https://www.googleapis.com/auth/youtube.upload`.
+
+Uploads are **operator-driven**: nothing is uploaded automatically, and there is
+no background worker or scheduler in this phase. A video is uploaded only when
+the operator calls `POST /youtube/uploads/{item_id}` for a specific item.
+
+**Uploads are private by default.** Only `private` and `unlisted` are accepted;
+`public` is refused (by configuration and by the upload request), so this phase
+can never produce a public release or schedule one.
+
+#### Manual setup (once)
+
+1. Create (or pick) a Google Cloud project at
+   <https://console.cloud.google.com/>.
+2. **Enable the API:** *APIs & Services → Library → YouTube Data API v3 →
+   Enable*.
+3. **OAuth consent screen:** choose *External*, fill in the app name and support
+   email, and add your own Google account under *Test users* (while the app is in
+   *Testing* mode it does not need verification for your own account).
+4. **Create credentials:** *APIs & Services → Credentials → Create credentials →
+   OAuth client ID*. Choose **Desktop app**. (If you prefer a *Web application*
+   client, add `YOUTUBE_OAUTH_REDIRECT_URI` below as an authorized redirect URI.)
+5. **Download the client secrets JSON** and point the app at it. Never paste the
+   secrets into chat or commit them — they are read from disk only:
+
+   ```
+   GOOGLE_OAUTH_CLIENT_FILE=/absolute/path/to/client_secret.json
+   YOUTUBE_TOKEN_FILE=/absolute/path/to/token.json
+   YOUTUBE_OAUTH_REDIRECT_URI=http://127.0.0.1:8000/youtube/oauth/callback
+   ```
+
+   The token file is written with owner-only permissions (`0600`); both paths are
+   git-ignored.
+6. Install the upload libraries (the app and tests run without them — they are
+   imported lazily only when an upload is attempted):
+
+   ```
+   .venv/bin/python -m pip install -r requirements.txt
+   ```
+
+#### Authorize the channel
+
+1. `GET /youtube/status` — confirms whether `configured`/`authorized` and whether
+   the upload libraries are installed (never returns a secret).
+2. `POST /youtube/oauth/start` — returns an `authorization_url` to open in a
+   browser. A random, single-use `state` protects the callback.
+3. `GET /youtube/oauth/callback` — Google redirects here; the app exchanges the
+   code, writes the token locally, and shows a short confirmation page.
+
+#### Upload safety
+
+- The worker (one item, on request) claims the item atomically and keeps the
+  item's unique **claim token** for the whole operation.
+- Immediately before uploading it re-checks that the item is still claimed by
+  this worker, that the clip is still `approved`, and that the rendered MP4 still
+  exists.
+- The upload is **resumable** (chunked). Transient transport/5xx failures are
+  retried *within the same session*, which resumes rather than starting over.
+- If a failure happens **after data was accepted**, the outcome is unknown: the
+  item is recorded as `failed` with `upload_status = "ambiguous"` and is
+  **never retried automatically** — a blind retry could create a duplicate video.
+  Check the channel on YouTube before retrying.
+- Quota and authorization failures are recorded with a sanitized reason, and map
+  to explicit messages (re-run the OAuth flow for auth errors).
+- The item is marked `published` **only** when YouTube confirms a video id *and*
+  the claim token still matches; the returned video id and upload result are
+  stored in the same atomic statement. `youtube_video_id`, `upload_status`,
+  `upload_error`, and `uploaded_at` were added to the queue table by an additive,
+  nullable migration.
+
+#### Endpoints
+
+- `GET /youtube/status` — OAuth configuration/authorization status.
+- `POST /youtube/oauth/start` — begin OAuth; returns the consent URL.
+- `GET /youtube/oauth/callback` — Google redirect target that stores the token.
+- `POST /youtube/uploads/{item_id}` — explicitly process one eligible item
+  (optional body `{"privacy_status": "private"|"unlisted"}`). Returns
+  `published`/`failed`/`ambiguous`; `409` if the item is not claimable or the
+  claim was lost; `400/409/503` for bad state, missing configuration, or missing
+  libraries.
+- `GET /youtube/uploads/{item_id}` — inspect upload status and the video id.
+
+#### Security limits
+
+The API keeps its existing local-only model: `uvicorn` binds to `127.0.0.1`, and
+there is **no authentication token** on these routes, so any local process that
+can reach the port can call them. Do not expose the port beyond localhost.
+Responses never contain a client secret, access token, refresh token, or a
+filesystem path.
+
 ## Project layout
 
 ```
@@ -375,9 +470,11 @@ app/            FastAPI application package
   routers/videos.py   POST /videos/preview, GET /videos/jobs/{id},
                       approval review/approve/reject/notify routes
   routers/queue.py    Publishing-queue routes under /publishing/queue
+  routers/youtube.py  OAuth + explicit upload controls under /youtube
   services/       media, paths, transcription, edit_planner, framing,
                   frame_sampler, framing_planner, renderer, video_pipeline,
-                  approvals, publishing, gemini_client, gemini_models
+                  approvals, publishing, youtube_auth, youtube_upload,
+                  upload_worker, gemini_client, gemini_models
 scripts/        Manual diagnostics (Gemini)
 tests/          Pytest test suite
 data/incoming/  Source videos (git-ignored, you provide them)

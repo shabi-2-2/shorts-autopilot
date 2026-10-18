@@ -1007,12 +1007,13 @@ def test_approval_records_are_separate_from_the_job_lifecycle(tmp_path: Path) ->
     assert after.clips == before.clips
 
 
-def test_api_surface_has_no_upload_oauth_or_publish_routes() -> None:
-    """Phase 4/5 surface: approval plus a publishing *queue*, but no uploads.
+def test_api_surface_matches_the_approved_phases() -> None:
+    """The full surface: approval + local queue + explicit YouTube controls.
 
-    Phase 5 adds a local queue that only records approved clips. There is still
-    no endpoint that uploads, authenticates with OAuth, talks to YouTube, or
-    performs a publish action.
+    Phase 6 adds OAuth and upload operator endpoints, so the Phase 4 ban on
+    "upload/oauth/youtube" no longer applies. What must still hold: every
+    mutating action is explicit and item-scoped, there is no bulk or automatic
+    publish, and no unsupported third-party platform is wired up.
     """
     paths = set(app.openapi()["paths"])
     assert paths == {
@@ -1028,11 +1029,19 @@ def test_api_surface_has_no_upload_oauth_or_publish_routes() -> None:
         "/publishing/queue/{item_id}/schedule",
         "/publishing/queue/{item_id}/cancel",
         "/publishing/queue/{item_id}/retry",
+        "/youtube/status",
+        "/youtube/oauth/start",
+        "/youtube/oauth/callback",
+        "/youtube/uploads/{item_id}",
     }
     for path in paths:
         lowered = path.lower()
+        # No unsupported third-party platform is wired up.
         assert not any(
-            banned in lowered for banned in ("upload", "oauth", "youtube")
+            banned in lowered
+            for banned in ("facebook", "tiktok", "instagram", "twitter", "linkedin")
         )
-        # No endpoint performs a publish/claim/upload action.
-        assert not lowered.endswith(("/publish", "/claim", "/upload"))
+        # No bulk/automatic publish action.
+        assert not lowered.endswith(("/publish", "/claim", "/publish-all"))
+    # The upload control is always scoped to a single queue item.
+    assert "/youtube/uploads/{item_id}" in paths

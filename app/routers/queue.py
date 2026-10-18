@@ -58,6 +58,11 @@ class QueueItemResponse(BaseModel):
     claimed_at: float | None = None
     claimed_by: str | None = None
     published_at: float | None = None
+    # Phase 6 upload metadata (video id is a public identifier; no paths/tokens).
+    youtube_video_id: str | None = None
+    upload_status: str | None = None
+    upload_error: str | None = None
+    uploaded_at: float | None = None
     created_at: float
     updated_at: float
 

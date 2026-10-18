@@ -17,3 +17,12 @@ python-dotenv==1.2.4
 
 # Phase 4: verified TLS for the approval SMTP transport (CA bundle only).
 certifi==2026.7.22
+
+# Phase 6: official YouTube Data API v3 + OAuth 2.0 (installed/local app flow).
+# This is the supported stack for resumable uploads and the loopback OAuth
+# redirect; the unofficial upload endpoints and browser automation are not used.
+# The code imports these lazily, so the app and the test suite run without them;
+# uploads need `pip install -r requirements.txt`.
+google-api-python-client==2.201.0
+google-auth-oauthlib==1.5.0
+google-auth-httplib2==0.4.4

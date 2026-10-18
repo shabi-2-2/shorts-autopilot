@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.services import approvals, gemini_client
+from app.services import approvals, gemini_client, youtube_auth, youtube_upload
 
 
 @pytest.fixture(autouse=True)
@@ -41,3 +41,23 @@ def _gemini_retry_is_single_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.setenv(gemini_client.ENV_MAX_ATTEMPTS, "1")
     monkeypatch.setattr(gemini_client, "_sleep", lambda _seconds: None)
+
+
+@pytest.fixture(autouse=True)
+def _youtube_unconfigured(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep every test without YouTube credentials or real dependencies.
+
+    Clears the Phase 6 OAuth/upload environment and empties the in-memory OAuth
+    state store, so no test can accidentally start a real authorization flow or
+    reach YouTube. Phase 6 tests opt in by passing their own config/fakes.
+    """
+    for name in (
+        youtube_auth.ENV_OAUTH_CLIENT_FILE,
+        youtube_auth.ENV_TOKEN_FILE,
+        youtube_auth.ENV_OAUTH_REDIRECT_URI,
+        youtube_upload.ENV_PRIVACY_STATUS,
+        youtube_upload.ENV_CATEGORY_ID,
+        youtube_upload.ENV_MADE_FOR_KIDS,
+    ):
+        monkeypatch.delenv(name, raising=False)
+    youtube_auth._PENDING_STATES.clear()

@@ -5,7 +5,7 @@ from typing import AsyncGenerator
 from fastapi import FastAPI
 
 from app.config import load_dotenv_if_present
-from app.routers import queue, videos
+from app.routers import queue, videos, youtube
 from app.services import publishing, video_pipeline
 
 # Ensure environment variables from .env are loaded on startup.
@@ -51,6 +51,7 @@ app = FastAPI(
 
 app.include_router(videos.router)
 app.include_router(queue.router)
+app.include_router(youtube.router)
 
 
 @app.get("/health")

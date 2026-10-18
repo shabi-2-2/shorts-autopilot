@@ -359,6 +359,10 @@ class JobStore:
                         claim_token TEXT,
                         lease_expires_at REAL,
                         published_at REAL,
+                        youtube_video_id TEXT,
+                        upload_status TEXT,
+                        upload_error TEXT,
+                        uploaded_at REAL,
                         created_at REAL NOT NULL,
                         updated_at REAL NOT NULL,
                         UNIQUE (job_id, clip_index)
@@ -369,6 +373,12 @@ class JobStore:
                 # this (unreleased) phase may have the table without the internal
                 # claim token. Adding it is safe and idempotent.
                 self._ensure_column(conn, "publishing_queue", "claim_token", "TEXT")
+                # Phase 6: upload metadata (YouTube video id and upload outcome).
+                # Additive/nullable so a Phase 5 database upgrades in place.
+                self._ensure_column(conn, "publishing_queue", "youtube_video_id", "TEXT")
+                self._ensure_column(conn, "publishing_queue", "upload_status", "TEXT")
+                self._ensure_column(conn, "publishing_queue", "upload_error", "TEXT")
+                self._ensure_column(conn, "publishing_queue", "uploaded_at", "REAL")
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_publishing_queue_status "
                     "ON publishing_queue(status);"
@@ -931,7 +941,8 @@ class JobStore:
     _PUBLISH_COLUMNS = (
         "id, job_id, clip_index, output_path, title, description, hashtags, "
         "status, scheduled_for, attempt_count, last_error, claimed_at, claimed_by, "
-        "claim_token, lease_expires_at, published_at, created_at, updated_at"
+        "claim_token, lease_expires_at, published_at, youtube_video_id, "
+        "upload_status, upload_error, uploaded_at, created_at, updated_at"
     )
 
     @staticmethod
@@ -962,6 +973,10 @@ class JobStore:
             claim_token=row["claim_token"],
             lease_expires_at=row["lease_expires_at"],
             published_at=row["published_at"],
+            youtube_video_id=row["youtube_video_id"],
+            upload_status=row["upload_status"],
+            upload_error=row["upload_error"],
+            uploaded_at=row["uploaded_at"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
@@ -1331,15 +1346,28 @@ class JobStore:
         )
 
     def complete_publish_item(
-        self, item_id: str, *, claim_token: str, now: float | None = None
+        self,
+        item_id: str,
+        *,
+        claim_token: str,
+        video_id: str | None = None,
+        upload_status: str | None = None,
+        now: float | None = None,
     ) -> PublishQueueItem:
         """Mark a claimed item published. Gated on the owning ``claim_token``.
 
         A worker that lost its lease (the item was released and perhaps
         re-claimed by another worker) has a stale token and is refused, so it
         can never complete an item owned by someone else.
+
+        Phase 6: when ``video_id`` is supplied the YouTube video id and upload
+        outcome are persisted in the same atomic statement, so an item can never
+        be marked published without the video id it was published as.
         """
         moment = time.time() if now is None else now
+        resolved_upload_status = upload_status
+        if resolved_upload_status is None and video_id is not None:
+            resolved_upload_status = "succeeded"
         conn = self._get_connection()
         try:
             with conn:
@@ -1348,11 +1376,20 @@ class JobStore:
                     UPDATE publishing_queue
                     SET status = ?, published_at = ?, claimed_at = NULL,
                         claimed_by = NULL, claim_token = NULL,
-                        lease_expires_at = NULL, last_error = NULL, updated_at = ?
+                        lease_expires_at = NULL, last_error = NULL,
+                        youtube_video_id = COALESCE(?, youtube_video_id),
+                        upload_status = COALESCE(?, upload_status),
+                        upload_error = NULL,
+                        uploaded_at = CASE WHEN ? IS NULL THEN uploaded_at ELSE ? END,
+                        updated_at = ?
                     WHERE id = ? AND status = ? AND claim_token = ?;
                     """,
                     (
                         QUEUE_PUBLISHED,
+                        moment,
+                        video_id,
+                        resolved_upload_status,
+                        video_id,
                         moment,
                         moment,
                         item_id,
@@ -1382,12 +1419,14 @@ class JobStore:
         *,
         error: str,
         claim_token: str,
+        upload_status: str | None = None,
         now: float | None = None,
     ) -> PublishQueueItem:
         """Mark a claimed item failed. Gated on the owning ``claim_token``.
 
         Like :meth:`complete_publish_item`, a stale worker cannot fail (and thus
-        disturb) an item it no longer owns.
+        disturb) an item it no longer owns. Phase 6 records the upload outcome
+        (e.g. ``failed`` or ``ambiguous``) alongside the sanitized reason.
         """
         moment = time.time() if now is None else now
         conn = self._get_connection()
@@ -1398,11 +1437,16 @@ class JobStore:
                     UPDATE publishing_queue
                     SET status = ?, last_error = ?, claimed_at = NULL,
                         claimed_by = NULL, claim_token = NULL,
-                        lease_expires_at = NULL, updated_at = ?
+                        lease_expires_at = NULL,
+                        upload_status = COALESCE(?, upload_status),
+                        upload_error = ?,
+                        updated_at = ?
                     WHERE id = ? AND status = ? AND claim_token = ?;
                     """,
                     (
                         QUEUE_FAILED,
+                        error,
+                        upload_status,
                         error,
                         moment,
                         item_id,

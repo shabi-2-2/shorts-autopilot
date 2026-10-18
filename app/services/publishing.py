@@ -193,6 +193,13 @@ class PublishQueueItem:
     claim_token: str | None = None
     lease_expires_at: float | None = None
     published_at: float | None = None
+    #: Phase 6: the YouTube video id returned by a confirmed upload, plus the
+    #: upload outcome. The video id is a public identifier (safe to expose); the
+    #: upload error is a sanitized, credential-free reason.
+    youtube_video_id: str | None = None
+    upload_status: str | None = None
+    upload_error: str | None = None
+    uploaded_at: float | None = None
     created_at: float = 0.0
     updated_at: float = 0.0
 
@@ -235,6 +242,10 @@ class PublishQueueItem:
             "claimed_at": self.claimed_at,
             "claimed_by": self.claimed_by,
             "published_at": self.published_at,
+            "youtube_video_id": self.youtube_video_id,
+            "upload_status": self.upload_status,
+            "upload_error": self.upload_error,
+            "uploaded_at": self.uploaded_at,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -469,16 +480,29 @@ def claim_item(
 
 
 def complete_item(
-    store: Any, item_id: str, *, claim_token: str, now: float | None = None
+    store: Any,
+    item_id: str,
+    *,
+    claim_token: str,
+    video_id: str | None = None,
+    upload_status: str | None = None,
+    now: float | None = None,
 ) -> PublishQueueItem:
     """Mark a claimed item as published.
 
     ``claim_token`` must be the token from the claim that owns the item. A
     worker whose lease has been released (and whose item may have been claimed
     by someone else) is refused instead of clobbering the live claim.
+
+    Phase 6: ``video_id`` (the YouTube video id from a confirmed upload) and the
+    upload outcome are persisted atomically with the status change.
     """
     return store.complete_publish_item(
-        item_id, claim_token=claim_token, now=_now(now)
+        item_id,
+        claim_token=claim_token,
+        video_id=video_id,
+        upload_status=upload_status,
+        now=_now(now),
     )
 
 
@@ -488,17 +512,20 @@ def fail_item(
     *,
     error: BaseException | str,
     claim_token: str,
+    upload_status: str | None = None,
     now: float | None = None,
     redact: Iterable[str] = (),
 ) -> PublishQueueItem:
     """Mark a claimed item as failed, recording only a sanitized reason.
 
     Like :func:`complete_item`, this is gated on the owning ``claim_token``.
+    Phase 6 records the upload outcome (e.g. ``failed`` or ``ambiguous``).
     """
     return store.fail_publish_item(
         item_id,
         error=safe_error_message(error, redact=redact),
         claim_token=claim_token,
+        upload_status=upload_status,
         now=_now(now),
     )
 
