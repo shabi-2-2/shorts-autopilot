@@ -261,6 +261,15 @@ def notify_job_approvals(job_id: str) -> JSONResponse:
     This is the recovery path when an initial delivery failed. It is a no-op
     when approval is disabled, and never marks a clip as emailed unless the
     transport actually accepted the message.
+
+    Delivery is best-effort: this endpoint always returns HTTP 200 so a mail
+    outage can never fail the caller or disturb the job lifecycle. Success must
+    therefore be read from the body, not the status code:
+
+    * ``enabled=false`` -- approval is off; nothing was attempted.
+    * ``failed>0`` -- one or more clips could not be delivered.
+    * ``outcomes`` -- a per-clip breakdown (``sent``/``skipped``/``failed``)
+      where each failure carries a sanitized SMTP reason (credentials redacted).
     """
     store = video_pipeline.get_job_store()
     job = store.get(job_id)

@@ -11,6 +11,7 @@ No test ever contacts an SMTP server: the transport is always a fake.
 from __future__ import annotations
 
 import re
+import smtplib
 import threading
 import time
 from pathlib import Path
@@ -100,11 +101,11 @@ def _email_token(message) -> str:
 
 
 def _store(tmp_path: Path) -> JobStore:
-    """A fresh, isolated SQLite database for one test.
+    """A fresh, file-backed SQLite database for one test.
 
-    A file DB is used instead of ``":memory:"`` because the store keys its
-    shared in-memory cache by ``id(self)``, which Python can recycle between
-    tests and thereby leak rows across them.
+    A file DB is used here so each test also exercises the real on-disk
+    persistence path; in-memory isolation is covered separately in
+    ``tests/test_job_store.py``.
     """
     return JobStore(str(tmp_path / "jobs.db"))
 
@@ -255,6 +256,131 @@ def test_resend_after_failure_rotates_token_and_sends(tmp_path: Path) -> None:
     assert store.decide_approval(
         approvals.hash_token(token), decision=approvals.DECISION_APPROVED
     ).ok
+
+
+# --- SMTP delivery diagnostics -------------------------------------------------
+
+
+class RaisingSender:
+    """A transport that always raises a specific exception (never contacts SMTP)."""
+
+    def __init__(self, exc: BaseException) -> None:
+        self.exc = exc
+        self.attempts = 0
+
+    def send(self, message) -> str:
+        self.attempts += 1
+        raise self.exc
+
+
+def test_notify_exposes_per_clip_sent_outcomes(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    job = _job([_clip(tmp_path, 0), _clip(tmp_path, 1)])
+    sender = FakeSender()
+
+    result = approvals.notify_job(job, store=store, config=_config(), sender=sender)
+
+    assert [o.clip_index for o in result.outcomes] == [0, 1]
+    assert all(o.outcome == approvals.NOTIFY_SENT for o in result.outcomes)
+    assert all(o.email_status == approvals.EMAIL_SENT for o in result.outcomes)
+    assert all(o.reason == "" for o in result.outcomes)
+
+    payload = result.to_dict()
+    assert payload["sent"] == 2 and payload["failed"] == 0
+    assert [o["outcome"] for o in payload["outcomes"]] == ["sent", "sent"]
+
+
+def test_smtp_authentication_failure_is_reported_and_persisted(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    job = _job([_clip(tmp_path, 0)])
+    exc = smtplib.SMTPAuthenticationError(
+        535,
+        b"5.7.8 Username and Password not accepted. "
+        b"Learn more at https://support.google.com/mail/?p=BadCredentials",
+    )
+
+    result = approvals.notify_job(
+        job, store=store, config=_config(), sender=RaisingSender(exc)
+    )
+
+    assert (result.sent, result.failed) == (0, 1)
+    outcome = result.outcomes[0]
+    assert outcome.outcome == approvals.NOTIFY_FAILED
+    assert "535" in outcome.reason
+    assert "hunter2" not in outcome.reason  # the configured password never leaks
+    assert result.detail  # a human-readable summary is always present
+
+    row = store.get_approval("job-1", 0)
+    assert row.email_status == approvals.EMAIL_FAILED
+    assert "535" in (row.email_error or "")
+    assert row.message_id is None
+    assert row.email_sent_at is None
+
+
+def test_smtp_connection_failure_is_reported_and_persisted(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    job = _job([_clip(tmp_path, 0)])
+    exc = smtplib.SMTPConnectError(421, b"4.7.0 Cannot connect, try again later")
+
+    result = approvals.notify_job(
+        job, store=store, config=_config(), sender=RaisingSender(exc)
+    )
+
+    assert result.failed == 1
+    assert result.outcomes[0].outcome == approvals.NOTIFY_FAILED
+    assert "421" in result.outcomes[0].reason
+    assert store.get_approval("job-1", 0).email_status == approvals.EMAIL_FAILED
+
+
+def test_successful_send_persists_status_and_message_id(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    job = _job([_clip(tmp_path, 0)])
+    sender = FakeSender()
+
+    result = approvals.notify_job(job, store=store, config=_config(), sender=sender)
+
+    assert (result.sent, result.failed) == (1, 0)
+    row = store.get_approval("job-1", 0)
+    assert row.email_status == approvals.EMAIL_SENT
+    assert row.email_error is None
+    assert row.message_id == "<msg-1@test>"
+    assert row.email_sent_at is not None
+
+
+def test_reported_error_redacts_configured_credentials(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    job = _job([_clip(tmp_path, 0)])
+    exc = RuntimeError(
+        "login failed for automation@example.com using hunter2 at smtp.example.com"
+    )
+
+    result = approvals.notify_job(
+        job,
+        store=store,
+        config=_config(
+            smtp_username="automation@example.com", smtp_password="hunter2"
+        ),
+        sender=RaisingSender(exc),
+    )
+
+    reason = result.outcomes[0].reason
+    assert "hunter2" not in reason
+    assert "automation@example.com" not in reason
+    assert "***" in reason
+
+
+def test_unconfigured_transport_is_reported_as_a_failure(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    job = _job([_clip(tmp_path, 0)])
+    config = _config(email_from="", email_to="", smtp_host="")
+
+    result = approvals.notify_job(
+        job, store=store, config=config, sender=approvals.SmtpEmailSender(config)
+    )
+
+    assert result.failed == 1
+    assert "not configured" in result.outcomes[0].reason
+    assert store.get_approval("job-1", 0).email_status == approvals.EMAIL_FAILED
 
 
 # --- decision lifecycle --------------------------------------------------------
@@ -531,10 +657,12 @@ def test_notify_endpoint_reports_result(api, tmp_path: Path, monkeypatch) -> Non
     assert response.status_code == 200
     assert response.json() == {
         "enabled": True,
+        "detail": "",
         "created": 0,
         "sent": 2,
         "failed": 0,
         "skipped": 0,
+        "outcomes": [],
     }
 
 
@@ -542,6 +670,66 @@ def test_notify_endpoint_unknown_job_is_404(api) -> None:
     client, _ = api
     response = client.post("/videos/jobs/missing/approvals/notify")
     assert response.status_code == 404
+
+
+def test_notify_endpoint_surfaces_per_clip_failure(
+    api, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, store = api
+    job_id, _ = _seed_job(store, tmp_path)
+    monkeypatch.setenv(approvals.ENV_SMTP_PASSWORD, "app-only-pw")
+    exc = smtplib.SMTPAuthenticationError(
+        535, b"5.7.8 Username and Password not accepted: app-only-pw"
+    )
+    monkeypatch.setattr(approvals, "SmtpEmailSender", lambda config: RaisingSender(exc))
+
+    response = client.post(f"/videos/jobs/{job_id}/approvals/notify")
+
+    # Best-effort by design: a mail outage must not fail the caller.
+    assert response.status_code == 200
+    body = response.json()
+    assert body["failed"] == 2  # both seeded clips fail to deliver
+    assert body["sent"] == 0
+    assert {o["outcome"] for o in body["outcomes"]} == {"failed"}
+    assert all("535" in o["reason"] for o in body["outcomes"])
+    assert "app-only-pw" not in response.text  # credential is redacted
+
+
+def test_notify_endpoint_surfaces_sent_outcomes(
+    api, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, store = api
+    job_id, _ = _seed_job(store, tmp_path)
+    monkeypatch.setattr(approvals, "SmtpEmailSender", lambda config: FakeSender())
+
+    response = client.post(f"/videos/jobs/{job_id}/approvals/notify")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["sent"] == 2 and body["failed"] == 0
+    assert all(o["outcome"] == "sent" for o in body["outcomes"])
+    assert store.get_approval(job_id, 0).email_status == approvals.EMAIL_SENT
+
+
+def test_notify_endpoint_disabled_reports_detail_and_sends_nothing(
+    api, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, store = api
+    job_id, _ = _seed_job(store, tmp_path)
+    monkeypatch.setenv(approvals.ENV_APPROVAL_ENABLED, "false")
+
+    def _explode(config):  # must never be constructed while disabled
+        raise AssertionError("transport constructed while approval is disabled")
+
+    monkeypatch.setattr(approvals, "SmtpEmailSender", _explode)
+
+    response = client.post(f"/videos/jobs/{job_id}/approvals/notify")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["enabled"] is False
+    assert body["outcomes"] == []
+    assert "disabled" in body["detail"].lower()
 
 
 # --- pipeline integration ------------------------------------------------------

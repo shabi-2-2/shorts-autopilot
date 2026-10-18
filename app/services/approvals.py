@@ -34,10 +34,24 @@ from dataclasses import dataclass
 from email.message import EmailMessage
 from email.utils import make_msgid
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Iterable, Protocol
 from urllib.parse import quote
 
 logger = logging.getLogger(__name__)
+
+# Load a local ``.env`` once, at import time, so this module is self-sufficient:
+# an entry point that imports only ``approvals`` must not silently report the
+# workflow as disabled merely because nothing imported :mod:`app.config` first.
+# ``override=False`` keeps real process variables authoritative. This is
+# deliberately *not* re-run inside :func:`load_config`, so the test suite can
+# clear these variables per-test without them being reloaded from a developer's
+# real ``.env``.
+try:
+    from app.config import load_dotenv_if_present
+
+    load_dotenv_if_present()
+except Exception:  # noqa: BLE001 - keep import robust when dotenv is unavailable
+    pass
 
 # --- Environment variable names ------------------------------------------------
 
@@ -94,6 +108,12 @@ OUTCOME_HTTP_STATUS = {
     OUTCOME_EXPIRED: 410,
 }
 
+# --- Per-clip notification outcomes --------------------------------------------
+
+NOTIFY_SENT = "sent"
+NOTIFY_FAILED = "failed"
+NOTIFY_SKIPPED = "skipped"
+
 
 def _env_str(name: str, default: str = "") -> str:
     raw = os.environ.get(name)
@@ -139,7 +159,12 @@ class ApprovalConfig:
 
 
 def load_config() -> ApprovalConfig:
-    """Resolve approval configuration from the environment (safe defaults)."""
+    """Resolve approval configuration from the environment (safe defaults).
+
+    The local ``.env`` is loaded once at import time (see the module-level call
+    above), so the values read here are the same regardless of which module was
+    imported first.
+    """
     enabled = _env_bool(ENV_APPROVAL_ENABLED, DEFAULT_APPROVAL_ENABLED)
 
     raw_ttl = _env_str(ENV_TOKEN_TTL)
@@ -262,22 +287,54 @@ class DecisionResult:
 
 
 @dataclass(frozen=True)
+class ClipNotifyOutcome:
+    """What happened to one clip during a notification pass.
+
+    ``reason`` is always sanitized: for a failure it is the delivery error with
+    any configured credential redacted, never the password, the raw token, or
+    the message body.
+    """
+
+    clip_index: int | None
+    outcome: str
+    reason: str = ""
+    email_status: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "clip_index": self.clip_index,
+            "outcome": self.outcome,
+            "reason": self.reason,
+            "email_status": self.email_status,
+        }
+
+
+@dataclass(frozen=True)
 class NotifyResult:
-    """Summary of an approval-notification pass. Safe to log/return."""
+    """Summary of an approval-notification pass. Safe to log/return.
+
+    Aggregate counts are kept for backward compatibility; ``outcomes`` carries a
+    per-clip breakdown so a delivery failure is never indistinguishable from
+    success at the HTTP layer (the endpoint still returns 200 by design).
+    """
 
     enabled: bool
+    detail: str = ""
     created: int = 0
     sent: int = 0
     failed: int = 0
     skipped: int = 0
+    outcomes: tuple[ClipNotifyOutcome, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "enabled": self.enabled,
+            "detail": self.detail,
             "created": self.created,
             "sent": self.sent,
             "failed": self.failed,
             "skipped": self.skipped,
+            "outcomes": [outcome.to_dict() for outcome in self.outcomes],
         }
 
 
@@ -328,11 +385,18 @@ class SmtpEmailSender:
 # --- Formatting helpers --------------------------------------------------------
 
 
-def _safe_error(exc: BaseException) -> str:
-    """A short, single-line, credential-free description of a failure."""
+def _safe_error(exc: BaseException, *, redact: Iterable[str] = ()) -> str:
+    """A short, single-line, credential-free description of a failure.
+
+    Any configured secret passed in ``redact`` is masked if it happens to appear
+    in the exception text, so a sanitized error can be logged or returned.
+    """
     text = str(exc).replace("\r", " ").replace("\n", " ").strip()
     if not text:
         text = exc.__class__.__name__
+    for secret in redact:
+        if secret:
+            text = text.replace(secret, "***")
     return text[:300]
 
 
@@ -453,12 +517,19 @@ def notify_job(
     """
     cfg = config or load_config()
     if not cfg.enabled:
-        return NotifyResult(enabled=False)
+        return NotifyResult(
+            enabled=False,
+            detail=(
+                "Approval workflow is disabled. Set APPROVAL_ENABLED=true and "
+                "configure SMTP_HOST, EMAIL_FROM, and EMAIL_TO to send review emails."
+            ),
+        )
 
     moment = time.time() if now is None else now
     active_sender: EmailSender = sender or SmtpEmailSender(cfg)
 
     created = sent = failed = skipped = 0
+    outcomes: list[ClipNotifyOutcome] = []
     job_id = str(getattr(job, "id", "") or "")
     clips = list(getattr(job, "clips", []) or [])
 
@@ -466,12 +537,20 @@ def notify_job(
         index = clip.get("index")
         if index is None:
             skipped += 1
+            outcomes.append(
+                ClipNotifyOutcome(None, NOTIFY_SKIPPED, "clip has no index")
+            )
             continue
         index = int(index)
         output = clip.get("output")
         if not output or not Path(str(output)).is_file():
             # Nothing renderable to review.
             skipped += 1
+            outcomes.append(
+                ClipNotifyOutcome(
+                    index, NOTIFY_SKIPPED, "no rendered clip file to review"
+                )
+            )
             continue
 
         try:
@@ -492,10 +571,23 @@ def notify_job(
             elif approval.status != DECISION_PENDING:
                 # A human already decided; never re-open it.
                 skipped += 1
+                outcomes.append(
+                    ClipNotifyOutcome(
+                        index,
+                        NOTIFY_SKIPPED,
+                        f"already {approval.status}",
+                        approval.email_status,
+                    )
+                )
                 continue
             elif approval.email_status == EMAIL_SENT and not approval.is_expired(moment):
                 # Already delivered with a live link.
                 skipped += 1
+                outcomes.append(
+                    ClipNotifyOutcome(
+                        index, NOTIFY_SKIPPED, "already delivered", approval.email_status
+                    )
+                )
                 continue
             else:
                 # Delivery previously failed, or the link expired: rotate to a
@@ -517,20 +609,27 @@ def notify_job(
             message_id = active_sender.send(message)
         except Exception as exc:  # noqa: BLE001 - never fail the caller
             failed += 1
+            # Never let a configured credential leak into the recorded error.
+            safe_error = _safe_error(
+                exc, redact=(cfg.smtp_password, cfg.smtp_username)
+            )
             try:
                 store.record_email_result(
                     job_id,
                     index,
                     email_status=EMAIL_FAILED,
-                    error=_safe_error(exc),
+                    error=safe_error,
                     message_id=None,
                     sent_at=None,
                     now=moment,
                 )
             except Exception:  # noqa: BLE001 - the store itself failed
                 pass
+            outcomes.append(
+                ClipNotifyOutcome(index, NOTIFY_FAILED, safe_error, EMAIL_FAILED)
+            )
             logger.warning(
-                "Approval email failed for job %s clip %s: %s", job_id, index, exc
+                "Approval email failed for job %s clip %s: %s", job_id, index, safe_error
             )
             continue
 
@@ -544,9 +643,31 @@ def notify_job(
             now=moment,
         )
         sent += 1
+        outcomes.append(
+            ClipNotifyOutcome(index, NOTIFY_SENT, "", EMAIL_SENT)
+        )
+
+    if failed:
+        detail = (
+            "Some approval emails could not be delivered; see outcomes for each "
+            "clip's sanitized reason."
+            if sent
+            else "No approval email could be delivered; see outcomes for the "
+            "sanitized reason."
+        )
+    elif sent:
+        detail = "Approval email(s) accepted by the SMTP server; see outcomes."
+    else:
+        detail = "Nothing sent; every clip was skipped. See outcomes for why."
 
     return NotifyResult(
-        enabled=True, created=created, sent=sent, failed=failed, skipped=skipped
+        enabled=True,
+        detail=detail,
+        created=created,
+        sent=sent,
+        failed=failed,
+        skipped=skipped,
+        outcomes=tuple(outcomes),
     )
 
 
