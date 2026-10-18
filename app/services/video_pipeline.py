@@ -356,6 +356,7 @@ class JobStore:
                         last_error TEXT,
                         claimed_at REAL,
                         claimed_by TEXT,
+                        claim_token TEXT,
                         lease_expires_at REAL,
                         published_at REAL,
                         created_at REAL NOT NULL,
@@ -364,6 +365,10 @@ class JobStore:
                     );
                     """
                 )
+                # Migration-compatible: a database created by an earlier build of
+                # this (unreleased) phase may have the table without the internal
+                # claim token. Adding it is safe and idempotent.
+                self._ensure_column(conn, "publishing_queue", "claim_token", "TEXT")
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_publishing_queue_status "
                     "ON publishing_queue(status);"
@@ -380,6 +385,24 @@ class JobStore:
             raise JobStoreCorruptError(
                 f"Failed to initialize schema in database at '{self._db_path}': {exc}"
             ) from exc
+
+    @staticmethod
+    def _ensure_column(
+        conn: sqlite3.Connection, table: str, column: str, ddl_type: str
+    ) -> None:
+        """Add ``column`` to ``table`` when an older schema lacks it.
+
+        Kept deliberately tiny: only additive, nullable columns are handled, so
+        an existing database is never rewritten or dropped.
+        """
+        try:
+            existing = {
+                row[1] for row in conn.execute(f"PRAGMA table_info({table});")
+            }
+        except sqlite3.DatabaseError:
+            return
+        if column not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type};")
 
     def _row_to_record(self, row: sqlite3.Row) -> JobRecord:
         clips_data = row["clips"]
@@ -908,7 +931,7 @@ class JobStore:
     _PUBLISH_COLUMNS = (
         "id, job_id, clip_index, output_path, title, description, hashtags, "
         "status, scheduled_for, attempt_count, last_error, claimed_at, claimed_by, "
-        "lease_expires_at, published_at, created_at, updated_at"
+        "claim_token, lease_expires_at, published_at, created_at, updated_at"
     )
 
     @staticmethod
@@ -936,6 +959,7 @@ class JobStore:
             last_error=row["last_error"],
             claimed_at=row["claimed_at"],
             claimed_by=row["claimed_by"],
+            claim_token=row["claim_token"],
             lease_expires_at=row["lease_expires_at"],
             published_at=row["published_at"],
             created_at=row["created_at"],
@@ -976,11 +1000,11 @@ class JobStore:
                     INSERT INTO publishing_queue (
                         id, job_id, clip_index, output_path, title, description,
                         hashtags, status, scheduled_for, attempt_count,
-                        last_error, claimed_at, claimed_by, lease_expires_at,
-                        published_at, created_at, updated_at
+                        last_error, claimed_at, claimed_by, claim_token,
+                        lease_expires_at, published_at, created_at, updated_at
                     )
                     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL,
-                           NULL, NULL, ?, ?
+                           NULL, NULL, NULL, ?, ?
                     WHERE EXISTS (
                         SELECT 1 FROM clip_approvals
                         WHERE job_id = ? AND clip_index = ? AND status = ?
@@ -1189,7 +1213,8 @@ class JobStore:
                     """
                     UPDATE publishing_queue
                     SET status = ?, last_error = NULL, claimed_at = NULL,
-                        claimed_by = NULL, lease_expires_at = NULL, updated_at = ?
+                        claimed_by = NULL, claim_token = NULL,
+                        lease_expires_at = NULL, updated_at = ?
                     WHERE id = ? AND status = ?;
                     """,
                     (target, moment, item_id, QUEUE_FAILED),
@@ -1215,8 +1240,13 @@ class JobStore:
         lease_seconds: int,
         now: float,
     ) -> PublishQueueItem | None:
-        """Shared atomic claim. One conditional UPDATE, one unique claim token."""
-        claim_token = f"{worker}#{uuid.uuid4().hex}"
+        """Shared atomic claim. One conditional UPDATE, one unique claim token.
+
+        ``claimed_by`` records the *worker name* (safe to expose); the separate
+        ``claim_token`` is the internal capability that later gates
+        ``complete``/``fail``. The row is re-read by its unique token.
+        """
+        claim_token = uuid.uuid4().hex
         lease_expires_at = now + max(1, int(lease_seconds))
 
         if item_id is None:
@@ -1240,7 +1270,8 @@ class JobStore:
                     f"""
                     UPDATE publishing_queue
                     SET status = ?, claimed_at = ?, claimed_by = ?,
-                        lease_expires_at = ?, attempt_count = attempt_count + 1,
+                        claim_token = ?, lease_expires_at = ?,
+                        attempt_count = attempt_count + 1,
                         last_error = NULL, updated_at = ?
                     WHERE {selector} AND status IN (?, ?)
                       AND (scheduled_for IS NULL OR scheduled_for <= ?);
@@ -1248,6 +1279,7 @@ class JobStore:
                     (
                         QUEUE_PUBLISHING,
                         now,
+                        worker,
                         claim_token,
                         lease_expires_at,
                         now,
@@ -1264,7 +1296,7 @@ class JobStore:
         if changed == 0:
             return None
         row = conn.execute(
-            f"SELECT {self._PUBLISH_COLUMNS} FROM publishing_queue WHERE claimed_by = ?;",
+            f"SELECT {self._PUBLISH_COLUMNS} FROM publishing_queue WHERE claim_token = ?;",
             (claim_token,),
         ).fetchone()
         return self._row_to_publish_item(row) if row is not None else None
@@ -1299,8 +1331,14 @@ class JobStore:
         )
 
     def complete_publish_item(
-        self, item_id: str, *, now: float | None = None
+        self, item_id: str, *, claim_token: str, now: float | None = None
     ) -> PublishQueueItem:
+        """Mark a claimed item published. Gated on the owning ``claim_token``.
+
+        A worker that lost its lease (the item was released and perhaps
+        re-claimed by another worker) has a stale token and is refused, so it
+        can never complete an item owned by someone else.
+        """
         moment = time.time() if now is None else now
         conn = self._get_connection()
         try:
@@ -1308,11 +1346,19 @@ class JobStore:
                 cursor = conn.execute(
                     """
                     UPDATE publishing_queue
-                    SET status = ?, published_at = ?, lease_expires_at = NULL,
-                        last_error = NULL, updated_at = ?
-                    WHERE id = ? AND status = ?;
+                    SET status = ?, published_at = ?, claimed_at = NULL,
+                        claimed_by = NULL, claim_token = NULL,
+                        lease_expires_at = NULL, last_error = NULL, updated_at = ?
+                    WHERE id = ? AND status = ? AND claim_token = ?;
                     """,
-                    (QUEUE_PUBLISHED, moment, moment, item_id, QUEUE_PUBLISHING),
+                    (
+                        QUEUE_PUBLISHED,
+                        moment,
+                        moment,
+                        item_id,
+                        QUEUE_PUBLISHING,
+                        claim_token,
+                    ),
                 )
                 changed = cursor.rowcount
         except sqlite3.DatabaseError as exc:
@@ -1322,7 +1368,8 @@ class JobStore:
 
         if changed == 0:
             raise InvalidQueueTransition(
-                f"Only a {QUEUE_PUBLISHING!r} queue item can be completed."
+                "Only the worker holding the current claim can complete this "
+                "queue item."
             )
         item = self.get_publish_item(item_id)
         if item is None:  # pragma: no cover
@@ -1330,8 +1377,18 @@ class JobStore:
         return item
 
     def fail_publish_item(
-        self, item_id: str, *, error: str, now: float | None = None
+        self,
+        item_id: str,
+        *,
+        error: str,
+        claim_token: str,
+        now: float | None = None,
     ) -> PublishQueueItem:
+        """Mark a claimed item failed. Gated on the owning ``claim_token``.
+
+        Like :meth:`complete_publish_item`, a stale worker cannot fail (and thus
+        disturb) an item it no longer owns.
+        """
         moment = time.time() if now is None else now
         conn = self._get_connection()
         try:
@@ -1339,11 +1396,19 @@ class JobStore:
                 cursor = conn.execute(
                     """
                     UPDATE publishing_queue
-                    SET status = ?, last_error = ?, lease_expires_at = NULL,
-                        claimed_at = NULL, claimed_by = NULL, updated_at = ?
-                    WHERE id = ? AND status = ?;
+                    SET status = ?, last_error = ?, claimed_at = NULL,
+                        claimed_by = NULL, claim_token = NULL,
+                        lease_expires_at = NULL, updated_at = ?
+                    WHERE id = ? AND status = ? AND claim_token = ?;
                     """,
-                    (QUEUE_FAILED, error, moment, item_id, QUEUE_PUBLISHING),
+                    (
+                        QUEUE_FAILED,
+                        error,
+                        moment,
+                        item_id,
+                        QUEUE_PUBLISHING,
+                        claim_token,
+                    ),
                 )
                 changed = cursor.rowcount
         except sqlite3.DatabaseError as exc:
@@ -1354,7 +1419,8 @@ class JobStore:
             raise QueueItemNotFoundError(f"Unknown queue item: {item_id}")
         if changed == 0:
             raise InvalidQueueTransition(
-                f"Only a {QUEUE_PUBLISHING!r} queue item can be marked failed."
+                "Only the worker holding the current claim can fail this queue "
+                "item."
             )
         return item
 
@@ -1372,7 +1438,7 @@ class JobStore:
                     """
                     UPDATE publishing_queue
                     SET status = ?, claimed_at = NULL, claimed_by = NULL,
-                        lease_expires_at = NULL,
+                        claim_token = NULL, lease_expires_at = NULL,
                         last_error = COALESCE(
                             last_error,
                             'Publishing lease expired before the worker finished.'

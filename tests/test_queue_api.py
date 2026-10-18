@@ -294,8 +294,11 @@ def test_retry_and_invalid(api: Api) -> None:
     )
 
     # Drive it to 'failed' directly through the store, then retry via the API.
-    api.store.claim_publish_item(item["item_id"], worker="w")
-    api.store.fail_publish_item(item["item_id"], error="boom")
+    claimed = api.store.claim_publish_item(item["item_id"], worker="w")
+    assert claimed is not None and claimed.claim_token
+    api.store.fail_publish_item(
+        item["item_id"], error="boom", claim_token=claimed.claim_token
+    )
     retried = api.client.post(f"/publishing/queue/{item['item_id']}/retry")
     assert retried.status_code == 200
     assert retried.json()["status"] == "queued"
@@ -312,6 +315,21 @@ def test_queue_responses_never_leak_local_paths(api: Api) -> None:
         blob = json.dumps(response.json())
         assert str(api.tmp) not in blob
         assert "output_path" not in blob
+
+
+def test_api_never_exposes_the_claim_token(api: Api) -> None:
+    job, _ = _seed_job(api)
+    item = _enqueue(api, job.id)
+    claimed = api.store.claim_publish_item(item["item_id"], worker="w")
+    assert claimed is not None and claimed.claim_token
+
+    response = api.client.get(f"/publishing/queue/{item['item_id']}")
+    assert response.status_code == 200
+    body = response.json()
+    assert "claim_token" not in body
+    assert claimed.claim_token not in json.dumps(body)
+    # The worker name is fine to surface; the capability token is not.
+    assert body["claimed_by"] == "w"
 
 
 def test_no_publish_endpoint_exists(api: Api) -> None:

@@ -333,10 +333,13 @@ approval is enough to enqueue even if the review email failed to send.
 - `published`, `cancelled` → terminal
 
 `queued` is ready now; `scheduled` has a future `scheduled_for`. `publishing`
-holds a lease (`claimed_by`, `lease_expires_at`); a lease that expires (e.g. a
-worker crash) is failed on startup and needs an explicit retry — it is never
-auto-resumed, mirroring job recovery. `attempt_count` and a **sanitized**
-`last_error` (no paths, no credentials) are recorded on failures.
+holds a lease (`claimed_by`, `lease_expires_at`) and an internal claim token;
+completing or failing an item is gated on that token, so a worker that lost its
+lease (after a crash or expiry) can never finish an item that was released and
+possibly re-claimed by someone else. A lease that expires is failed on startup
+and needs an explicit retry — it is never auto-resumed, mirroring job recovery.
+`attempt_count` and a **sanitized** `last_error` (no paths, no credentials) are
+recorded on failures. The claim token is never returned by the API.
 
 **Eligibility.** Only a clip with an `approved` decision can be queued; pending,
 rejected, unknown, or missing-approval clips are refused. The rendered MP4 must

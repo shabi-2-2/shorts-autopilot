@@ -186,6 +186,11 @@ class PublishQueueItem:
     last_error: str | None = None
     claimed_at: float | None = None
     claimed_by: str | None = None
+    #: Capability token for the current claim. Internal only: it gates
+    #: ``complete``/``fail`` so a worker that has lost its lease (its item was
+    #: released and possibly re-claimed by someone else) cannot finish or fail
+    #: an item it no longer owns. Never serialized by :meth:`to_dict`.
+    claim_token: str | None = None
     lease_expires_at: float | None = None
     published_at: float | None = None
     created_at: float = 0.0
@@ -427,6 +432,7 @@ def claim_next_item(
             store,
             item.item_id,
             error="Rendered artifact is missing; refusing to publish.",
+            claim_token=item.claim_token,
             now=moment,
         )
     return item
@@ -456,16 +462,24 @@ def claim_item(
             store,
             item.item_id,
             error="Rendered artifact is missing; refusing to publish.",
+            claim_token=item.claim_token,
             now=moment,
         )
     return item
 
 
 def complete_item(
-    store: Any, item_id: str, *, now: float | None = None
+    store: Any, item_id: str, *, claim_token: str, now: float | None = None
 ) -> PublishQueueItem:
-    """Mark a claimed item as published."""
-    return store.complete_publish_item(item_id, now=_now(now))
+    """Mark a claimed item as published.
+
+    ``claim_token`` must be the token from the claim that owns the item. A
+    worker whose lease has been released (and whose item may have been claimed
+    by someone else) is refused instead of clobbering the live claim.
+    """
+    return store.complete_publish_item(
+        item_id, claim_token=claim_token, now=_now(now)
+    )
 
 
 def fail_item(
@@ -473,12 +487,19 @@ def fail_item(
     item_id: str,
     *,
     error: BaseException | str,
+    claim_token: str,
     now: float | None = None,
     redact: Iterable[str] = (),
 ) -> PublishQueueItem:
-    """Mark a claimed item as failed, recording only a sanitized reason."""
+    """Mark a claimed item as failed, recording only a sanitized reason.
+
+    Like :func:`complete_item`, this is gated on the owning ``claim_token``.
+    """
     return store.fail_publish_item(
-        item_id, error=safe_error_message(error, redact=redact), now=_now(now)
+        item_id,
+        error=safe_error_message(error, redact=redact),
+        claim_token=claim_token,
+        now=_now(now),
     )
 
 

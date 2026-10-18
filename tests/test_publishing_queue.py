@@ -7,6 +7,7 @@ in-memory) SQLite store under ``tmp_path``.
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -299,6 +300,47 @@ def test_schedule_rejects_past_time(tmp_path: Path) -> None:
         publishing.schedule_item(store, item.item_id, scheduled_for=time.time() - 1)
 
 
+def test_scheduled_item_is_claimable_exactly_at_its_due_time(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    job, _ = _make_job(store, tmp_path)
+    due = 1_000_000.0
+    item, _ = _enqueue(store, job.id, scheduled_for=due, now=due - 100)
+
+    # Just before the due instant -> not claimable.
+    assert publishing.claim_next_item(store, worker="w", now=due - 0.001) is None
+    assert item.status == publishing.QUEUE_SCHEDULED
+
+    # Exactly at (and after) the due instant -> claimable.
+    claimed = publishing.claim_next_item(store, worker="w", now=due)
+    assert claimed is not None and claimed.item_id == item.item_id
+    assert claimed.status == publishing.QUEUE_PUBLISHING
+
+
+def test_scheduling_is_timezone_agnostic_epoch_seconds(tmp_path: Path) -> None:
+    """Timestamps are UTC epoch seconds, so local zone never matters."""
+    from datetime import datetime, timedelta, timezone
+
+    store = _store(tmp_path)
+    job, _ = _make_job(store, tmp_path)
+
+    aware_utc = datetime.now(timezone.utc) + timedelta(hours=2)
+    naive_local = datetime.now() + timedelta(hours=2)
+    # Both describe the same absolute instant; `.timestamp()` is epoch-based.
+    assert abs(aware_utc.timestamp() - naive_local.timestamp()) < 1.0
+
+    _enqueue(store, job.id, scheduled_for=aware_utc.timestamp())
+
+    # Using the *local-naive* conversion for "now" gives the same verdict.
+    assert (
+        publishing.claim_next_item(
+            store, worker="w", now=naive_local.timestamp() - 1
+        )
+        is None
+    )
+    claimed = publishing.claim_next_item(store, worker="w", now=naive_local.timestamp())
+    assert claimed is not None and claimed.status == publishing.QUEUE_PUBLISHING
+
+
 def test_cancel_only_from_eligible_states(tmp_path: Path) -> None:
     store = _store(tmp_path)
     job, _ = _make_job(store, tmp_path)
@@ -317,8 +359,10 @@ def test_retry_failed_item_clears_error_and_requeues(tmp_path: Path) -> None:
     item, _ = _enqueue(store, job.id)
 
     claimed = publishing.claim_item(store, item.item_id, worker="w1")
-    assert claimed is not None
-    failed = publishing.fail_item(store, item.item_id, error="boom")
+    assert claimed is not None and claimed.claim_token
+    failed = publishing.fail_item(
+        store, item.item_id, error="boom", claim_token=claimed.claim_token
+    )
     assert failed.status == publishing.QUEUE_FAILED and failed.last_error == "boom"
 
     retried = publishing.retry_item(store, item.item_id)
@@ -359,7 +403,9 @@ def test_claim_next_marks_publishing_and_counts_attempt(tmp_path: Path) -> None:
     assert claimed is not None and claimed.item_id == item.item_id
     assert claimed.status == publishing.QUEUE_PUBLISHING
     assert claimed.attempt_count == 1
-    assert claimed.claimed_by and claimed.claimed_by.startswith("worker-1#")
+    assert claimed.claimed_by == "worker-1"
+    assert claimed.claim_token  # internal capability, separate from the worker name
+    assert claimed.claimed_by not in (claimed.claim_token or "")
     # Nothing else is claimable now.
     assert publishing.claim_next_item(store, worker="worker-2") is None
 
@@ -427,18 +473,23 @@ def test_complete_and_fail_transitions(tmp_path: Path) -> None:
     job, _ = _make_job(store, tmp_path)
     item, _ = _enqueue(store, job.id)
 
-    # Completing an unclaimed item is refused.
+    # Completing an unclaimed item is refused (no live claim token).
     with pytest.raises(InvalidQueueTransition):
-        publishing.complete_item(store, item.item_id)
+        publishing.complete_item(store, item.item_id, claim_token="not-a-claim")
 
-    publishing.claim_item(store, item.item_id, worker="w")
-    published = publishing.complete_item(store, item.item_id)
+    claimed = publishing.claim_item(store, item.item_id, worker="w")
+    assert claimed is not None and claimed.claim_token
+    published = publishing.complete_item(
+        store, item.item_id, claim_token=claimed.claim_token
+    )
     assert published.status == publishing.QUEUE_PUBLISHED
     assert published.published_at is not None
 
     # A published item cannot be failed or retried.
     with pytest.raises(InvalidQueueTransition):
-        publishing.fail_item(store, item.item_id, error="late")
+        publishing.fail_item(
+            store, item.item_id, error="late", claim_token=claimed.claim_token
+        )
     with pytest.raises(InvalidQueueTransition):
         publishing.retry_item(store, item.item_id)
 
@@ -459,6 +510,80 @@ def test_release_stale_claims_fails_only_expired_leases(tmp_path: Path) -> None:
     stale = store.get_publish_item(item.item_id)
     assert stale.status == publishing.QUEUE_FAILED
     assert stale.claimed_by is None
+    assert stale.claim_token is None
+
+
+def test_stale_worker_cannot_complete_or_fail_after_losing_its_lease(
+    tmp_path: Path,
+) -> None:
+    """Regression: a worker whose lease was released must not finish an item.
+
+    The dangerous case is a *re-claimed* item: worker A's lease expires, the
+    item is failed, retried, and claimed by worker B. Stale A must be refused,
+    not allowed to mark B's in-flight work as published or failed.
+    """
+    store = _store(tmp_path)
+    job, _ = _make_job(store, tmp_path)
+    item, _ = _enqueue(store, job.id)
+
+    a = publishing.claim_item(
+        store, item.item_id, worker="A", lease_seconds=1, now=1000.0
+    )
+    assert a is not None and a.claim_token and a.claimed_by == "A"
+    stale_token = a.claim_token
+
+    # A's lease expires; recovery fails the item (never auto-resumes).
+    assert publishing.release_stale_claims(store, now=1001.0) == 1
+    assert store.get_publish_item(item.item_id).status == publishing.QUEUE_FAILED
+
+    # Explicit retry, then worker B claims the same item.
+    publishing.retry_item(store, item.item_id, now=1002.0)
+    b = publishing.claim_item(
+        store, item.item_id, worker="B", lease_seconds=1000, now=1003.0
+    )
+    assert b is not None and b.claim_token and b.claim_token != stale_token
+
+    # Stale A cannot complete or fail B's live claim.
+    with pytest.raises(InvalidQueueTransition):
+        publishing.complete_item(
+            store, item.item_id, claim_token=stale_token, now=1004.0
+        )
+    with pytest.raises(InvalidQueueTransition):
+        publishing.fail_item(
+            store,
+            item.item_id,
+            error="stale",
+            claim_token=stale_token,
+            now=1005.0,
+        )
+
+    live = store.get_publish_item(item.item_id)
+    assert live.status == publishing.QUEUE_PUBLISHING
+    assert live.claim_token == b.claim_token and live.claimed_by == "B"
+
+    # The real owner can still finish normally, and completion clears the claim.
+    done = publishing.complete_item(
+        store, item.item_id, claim_token=b.claim_token, now=1006.0
+    )
+    assert done.status == publishing.QUEUE_PUBLISHED
+    assert done.claimed_by is None and done.claim_token is None
+    assert done.published_at == pytest.approx(1006.0)
+
+
+def test_claim_token_is_never_serialized(tmp_path: Path) -> None:
+    """The internal capability token must not leak through the API view."""
+    store = _store(tmp_path)
+    job, _ = _make_job(store, tmp_path)
+    item, _ = _enqueue(store, job.id)
+
+    claimed = publishing.claim_item(store, item.item_id, worker="secret-worker")
+    assert claimed is not None and claimed.claim_token
+
+    payload = claimed.to_dict()
+    assert "claim_token" not in payload
+    assert claimed.claim_token not in json.dumps(payload)
+    # The worker name is safe to expose; the capability token is not.
+    assert payload["claimed_by"] == "secret-worker"
 
 
 # --- persistence & isolation ---------------------------------------------------
@@ -493,6 +618,56 @@ def test_in_memory_stores_do_not_share_the_queue(tmp_path: Path) -> None:
     finally:
         a.close()
         b.close()
+
+
+def test_migration_adds_claim_token_to_pre_existing_queue_table(
+    tmp_path: Path,
+) -> None:
+    """An older (same-phase) database gains the internal column additively."""
+    db = tmp_path / "jobs.db"
+    legacy = sqlite3.connect(str(db))
+    legacy.execute(
+        """
+        CREATE TABLE publishing_queue (
+            id TEXT PRIMARY KEY,
+            job_id TEXT NOT NULL,
+            clip_index INTEGER NOT NULL,
+            output_path TEXT NOT NULL,
+            title TEXT NOT NULL DEFAULT '',
+            description TEXT,
+            hashtags TEXT,
+            status TEXT NOT NULL DEFAULT 'queued',
+            scheduled_for REAL,
+            attempt_count INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            claimed_at REAL,
+            claimed_by TEXT,
+            lease_expires_at REAL,
+            published_at REAL,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            UNIQUE (job_id, clip_index)
+        );
+        """
+    )
+    legacy.commit()
+    legacy.close()
+
+    store = JobStore(str(db))
+    try:
+        # Selecting every queue column (including claim_token) must not fail.
+        assert store.list_publish_items() == []
+    finally:
+        store.close()
+
+    check = sqlite3.connect(str(db))
+    try:
+        columns = {
+            row[1] for row in check.execute("PRAGMA table_info(publishing_queue);")
+        }
+    finally:
+        check.close()
+    assert "claim_token" in columns
 
 
 # --- state machine & safe errors -----------------------------------------------
