@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 
@@ -21,6 +22,8 @@ from app.services.renderer import (
     CaptionCue,
     RenderOptions,
     RenderResult,
+    escape_filter_path,
+    render_clip,
 )
 from app.services.transcription import TranscriptSegment, TranscriptionResult
 from app.services.video_pipeline import (
@@ -355,6 +358,176 @@ def test_run_job_records_caption_burn_failure(tmp_path: Path) -> None:
             ),
         ),
         burn_captions=True,
+    )
+
+    assert record.status == STATUS_FAILED
+    assert record.stage == STAGE_RENDERING
+    assert "libass" in (record.error or "")
+
+
+def _wire_real_renderer(tmp_path: Path, monkeypatch, captured: dict) -> PipelineHooks:
+    """Hooks that keep the real renderer but fake the ffmpeg process itself.
+
+    Lets a test assert the exact ``-vf`` argument the application builds
+    (including the resolved subtitle path) without spawning ffmpeg.
+    """
+    import app.services.renderer as renderer_module
+
+    monkeypatch.setattr(renderer_module, "ffmpeg_has_filter", lambda *a, **k: True)
+
+    def fake_probe(path):
+        return MediaInfo(
+            path=Path(path),
+            duration=10.0,
+            width=1080,
+            height=1920,
+            has_video=True,
+            has_audio=True,
+        )
+
+    monkeypatch.setattr(renderer_module, "probe_media", fake_probe)
+
+    def fake_run_ffmpeg(args, *, timeout=0.0, ffmpeg_path=None):
+        captured["args"] = list(args)
+        captured["ffmpeg_path"] = ffmpeg_path
+        out = Path(args[-1])
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"rendered")
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(renderer_module, "run_ffmpeg", fake_run_ffmpeg)
+
+    return replace(_hooks(tmp_path), render=render_clip)
+
+
+def test_pipeline_burns_captions_into_ffmpeg_by_default(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A plain pipeline run must hand ffmpeg a subtitles filter.
+
+    Regression test for the reported defect: burn-in defaulted to off, so a
+    normal run produced an MP4 together with a valid ``.srt`` sidecar but no
+    captions in the video (a direct ffmpeg call using the same two files
+    worked). Drives the real renderer and only fakes the ffmpeg process, then
+    asserts the exact filter and the resolved subtitle path.
+    """
+    src = _source(tmp_path)
+    captured: dict = {}
+    hooks = _wire_real_renderer(tmp_path, monkeypatch, captured)
+
+    result = execute_pipeline(
+        "job-default-burn", src, paths=_paths(tmp_path), hooks=hooks
+    )
+
+    args = captured["args"]
+    video_filter = args[args.index("-vf") + 1]
+    sidecar = result.clips[0].caption_path
+
+    assert sidecar is not None and sidecar.exists()
+    # The filter names the resolved sidecar, escaped for the filtergraph.
+    assert f"subtitles=filename={escape_filter_path(str(sidecar))}" in video_filter
+    # Unescaped, it still carries the Phase 3 styling: bold white text, a black
+    # outline, and the bottom/left/right safe margins.
+    unescaped = video_filter.replace("\\", "")
+    for token in (
+        "force_style=",
+        "FontName=Arial",
+        "FontSize=",
+        "PrimaryColour=&H00FFFFFF",
+        "OutlineColour=&H00000000",
+        "Bold=1",
+        "Alignment=2",
+        "MarginL=",
+        "MarginR=",
+        "MarginV=",
+    ):
+        assert token in unescaped
+    assert str(sidecar).startswith(str(tmp_path))
+    # The clip is the planned range, not the whole source.
+    assert args[args.index("-ss") + 1] == "1.000"
+    assert args[args.index("-t") + 1] == "10.000"
+
+
+def test_pipeline_can_opt_out_of_burn_in(tmp_path: Path, monkeypatch) -> None:
+    """``burn_captions=False`` must still render a clean clip plus sidecar."""
+    src = _source(tmp_path)
+    captured: dict = {}
+    hooks = _wire_real_renderer(tmp_path, monkeypatch, captured)
+
+    result = execute_pipeline(
+        "job-no-burn",
+        src,
+        paths=_paths(tmp_path),
+        hooks=hooks,
+        burn_captions=False,
+    )
+
+    video_filter = captured["args"][captured["args"].index("-vf") + 1]
+    assert "subtitles=" not in video_filter
+    # The sidecar is still written for use elsewhere.
+    assert result.clips[0].caption_path is not None
+    assert result.clips[0].caption_path.exists()
+
+
+def test_pipeline_skips_burn_in_for_a_clip_with_no_speech(tmp_path: Path) -> None:
+    """Burn-in on by default must not fail a clip whose range has no speech."""
+    src = _source(tmp_path)
+    captured: dict = {}
+
+    def render(source, start, end, output, options=None, caption_cues=None, source_info=None):
+        captured["burn"] = options.burn_captions
+        captured["cues"] = list(caption_cues or [])
+        out = Path(output)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"clip")
+        return RenderResult(
+            output_path=out,
+            caption_path=None,
+            width=1080,
+            height=1920,
+            duration=end - start,
+            captions_burned=False,
+        )
+
+    # The planned clip (1.0-11.0) covers silence; the only speech is much later.
+    transcript = TranscriptionResult(
+        language="en",
+        segments=(TranscriptSegment(start=30.0, end=40.0, text="Later speech"),),
+        model="ggml-base.en.bin",
+    )
+    hooks = replace(_hooks(tmp_path, transcript=transcript), render=render)
+
+    result = execute_pipeline(
+        "job-silent-clip", src, paths=_paths(tmp_path), hooks=hooks
+    )
+
+    assert captured["burn"] is False
+    assert captured["cues"] == []
+    assert result.clips[0].caption_path is None
+
+
+def test_run_job_fails_loudly_when_default_burn_in_is_unsupported(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Default burn-in must never silently fall back to an uncaptioned clip."""
+    import app.services.renderer as renderer_module
+
+    src = _source(tmp_path)
+    store = JobStore()
+    job = store.create("clip.mp4", src)
+
+    monkeypatch.setattr(renderer_module, "ffmpeg_has_filter", lambda *a, **k: False)
+    monkeypatch.setattr(
+        renderer_module,
+        "run_ffmpeg",
+        lambda *a, **k: pytest.fail("ffmpeg must not run without the filter"),
+    )
+
+    record = run_job(
+        job.id,
+        paths=_paths(tmp_path),
+        store=store,
+        hooks=replace(_hooks(tmp_path), render=render_clip),
     )
 
     assert record.status == STATUS_FAILED

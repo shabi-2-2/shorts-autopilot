@@ -455,3 +455,108 @@ def test_burn_captions_fails_loudly_without_libass(tmp_path) -> None:
     assert "subtitles" in str(exc.value)
     # No clip is produced when captions were requested but cannot be burned.
     assert not out.exists()
+
+
+# --- End-to-end pipeline burn-in (the application's own render path) ------
+
+
+def _srt_seconds(stamp: str) -> float:
+    hours, minutes, rest = stamp.split(":")
+    seconds, millis = rest.split(",")
+    return int(hours) * 3600 + int(minutes) * 60 + int(seconds) + int(millis) / 1000
+
+
+@requires_ffmpeg
+@requires_caption_support
+def test_pipeline_burns_captions_by_default(tmp_path, monkeypatch) -> None:
+    """A normal pipeline run must produce captions in the rendered video.
+
+    Regression test for the reported defect: burn-in defaulted to off, so the
+    application wrote a valid ``.srt`` sidecar but returned a video without
+    captions. This drives the real ``execute_pipeline`` (real ffmpeg, real
+    renderer, real sidecar) with only transcription and planning faked, then
+    checks the caption ink is in the *pixels* of the produced clip.
+    """
+    from app.config import AppPaths
+    from app.services.edit_planner import ClipPlan, EditPlan
+    from app.services.transcription import TranscriptionResult
+    from app.services.video_pipeline import PipelineHooks, execute_pipeline
+
+    ffmpeg = _caption_capable_ffmpeg()
+    assert ffmpeg is not None
+    monkeypatch.setenv("FFMPEG_PATH", ffmpeg)
+
+    incoming = tmp_path / "incoming"
+    incoming.mkdir(parents=True, exist_ok=True)
+    source = incoming / "source.mp4"
+    proc = subprocess.run(
+        [
+            ffmpeg, "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=black:s=1280x720:r=30:d=8",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=8",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+            "-y", str(source),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    segments = (
+        TranscriptSegment(
+            start=0.5,
+            end=5.0,
+            text="Well, see, I got drunk, and then got my picture taken",
+        ),
+    )
+
+    def fake_transcribe(audio, config=None):
+        return TranscriptionResult(language="en", segments=segments, model="fake")
+
+    def fake_plan(segments, duration, settings=None, client=None):
+        return EditPlan(
+            clips=(
+                ClipPlan(
+                    start=0.0,
+                    end=6.0,
+                    hook="Hook",
+                    title="Title",
+                    rationale="Because",
+                    caption="Caption",
+                ),
+            ),
+            source_duration=8.0,
+            model="fake",
+        )
+
+    paths = AppPaths(incoming_dir=incoming, data_dir=tmp_path / "data")
+    result = execute_pipeline(
+        "integration-default",
+        source,
+        paths=paths,
+        hooks=PipelineHooks(transcribe=fake_transcribe, plan=fake_plan),
+    )
+
+    clip = result.clips[0]
+    assert clip.caption_path is not None and clip.caption_path.exists()
+
+    rendered = probe_media(clip.output_path)
+    assert (rendered.width, rendered.height) == (1080, 1920)
+
+    blocks = [b for b in clip.caption_path.read_text().split("\n\n") if b.strip()]
+    assert blocks, "the pipeline produced no cues for a clip that has speech"
+
+    # Ink must be present inside every cue window...
+    for block in blocks:
+        start_stamp = block.splitlines()[1].split(" --> ")[0]
+        at = _srt_seconds(start_stamp) + 0.25
+        box = _ink_box(ffmpeg, clip.output_path, at)
+        assert box is not None, f"no caption ink at {start_stamp} in the clip"
+        assert _bottom_gap(box) >= 300
+
+    # ... and absent in the silence after the last cue (the source is black).
+    last_end = _srt_seconds(blocks[-1].splitlines()[1].split(" --> ")[1])
+    quiet = min(5.9, last_end + 0.5)
+    assert _ink_box(ffmpeg, clip.output_path, quiet) is None

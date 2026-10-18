@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -537,7 +537,7 @@ def execute_pipeline(
     paths: AppPaths,
     hooks: PipelineHooks | None = None,
     render_options: RenderOptions | None = None,
-    burn_captions: bool = False,
+    burn_captions: bool = True,
     whisper_config: WhisperConfig | None = None,
     gemini_settings: Any | None = None,
     gemini_client: Any | None = None,
@@ -545,22 +545,18 @@ def execute_pipeline(
 ) -> PipelineResult:
     """Run the full pipeline and return the result.
 
+    ``burn_captions`` defaults to on: the pipeline transcribes and writes .srt
+    sidecars anyway, so rendering without the burned-in text produced clips that
+    looked unsubtitled. Pass ``False`` to render clean clips plus sidecars.
+
     Raises PipelineError with the failing ``stage`` set on any failure.
     """
     deps = hooks or PipelineHooks()
     opts = render_options or RenderOptions(burn_captions=burn_captions)
     if burn_captions and not opts.burn_captions:
-        opts = RenderOptions(
-            width=opts.width,
-            height=opts.height,
-            strategy=opts.strategy,
-            fps=opts.fps,
-            crf=opts.crf,
-            preset=opts.preset,
-            audio_bitrate=opts.audio_bitrate,
-            burn_captions=True,
-            timeout_seconds=opts.timeout_seconds,
-        )
+        # Route-like input: RenderOptions built without the flag. Copy rather
+        # than rebuild so a new RenderOptions field can never be dropped here.
+        opts = replace(opts, burn_captions=True)
 
     source = Path(source_path)
     if not source.is_file():
@@ -636,6 +632,11 @@ def execute_pipeline(
         cues: list[CaptionCue] = build_caption_cues(
             transcript.segments, clip.start, clip.end
         )
+        # Burn-in is on by default, but this clip may cover a stretch with no
+        # speech. Asking the renderer to burn without cues is an error there (it
+        # must never produce an uncaptioned clip silently), so only request it
+        # when this clip actually has captions.
+        clip_options = opts if cues else replace(opts, burn_captions=False)
         output_path = artifacts_dir / f"clip_{index:02d}.mp4"
         try:
             result = deps.render(
@@ -643,7 +644,7 @@ def execute_pipeline(
                 clip.start,
                 clip.end,
                 output_path,
-                options=opts,
+                options=clip_options,
                 caption_cues=cues,
                 source_info=info,
             )
@@ -686,12 +687,14 @@ def run_job(
     store: JobStore,
     hooks: PipelineHooks | None = None,
     render_options: RenderOptions | None = None,
-    burn_captions: bool = False,
+    burn_captions: bool = True,
     whisper_config: WhisperConfig | None = None,
     gemini_settings: Any | None = None,
     gemini_client: Any | None = None,
 ) -> JobRecord:
     """Execute a queued job, recording success or a actionable failure.
+
+    ``burn_captions`` defaults to on, matching :func:`execute_pipeline`.
 
     Never raises: failures are captured in the JobRecord so the API can report
     them. This is the function handed to the background task runner.

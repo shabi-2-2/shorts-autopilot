@@ -114,8 +114,11 @@ render each clip to a 1080x1920 MP4 with `ffmpeg`.
 ### API
 
 - `POST /videos/preview` — body `{"path": "clip.mp4", "strategy": "crop"|"pad",
-  "burn_captions": bool}`. Returns `202` with a job id immediately; the heavy
-  work runs in the background. The path must be a file directly inside the
+  "burn_captions": bool}`. `burn_captions` **defaults to `true`**: the pipeline
+  transcribes and writes `.srt` sidecars anyway, so rendering without the
+  burned-in text produced clips that looked unsubtitled. Send `false` to render
+  clean clips and use the sidecars. Returns `202` with a job id immediately; the
+  heavy work runs in the background. The path must be a file directly inside the
   configured incoming directory (absolute paths, `..` traversal, symlink
   escapes, unknown extensions, and missing files are rejected with `400`,
   `415`, or `404`).
@@ -142,9 +145,12 @@ plain `ffmpeg` bottle may omit libass even though the library is installed; the
 
 - The `.srt` sidecar is always written next to each clip with **clip-relative**
   timestamps, and is kept even when captions are also burned in.
-- When `burn_captions: true` and the active ffmpeg cannot burn captions, the
-  clip is **not** rendered: the job fails with an actionable error instead of
-  producing an uncaptioned video silently.
+- Captions are burned in **by default** (the API and the pipeline both default
+  `burn_captions` to `true`); pass `false` to render clean clips plus sidecars.
+  A clip whose range contains no speech simply renders without captions.
+- When burn-in is on and the active ffmpeg cannot burn captions, the clip is
+  **not** rendered: the job fails with an actionable error instead of producing
+  an uncaptioned video silently.
 - To enable burn-in without changing your default `ffmpeg`, point `FFMPEG_PATH`
   at a libass-enabled binary, e.g.
 

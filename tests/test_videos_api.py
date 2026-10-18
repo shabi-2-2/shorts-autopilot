@@ -165,7 +165,31 @@ def test_preview_forwards_burn_captions_to_job(
     assert captured["render_options"].strategy == "pad"
 
 
-def test_preview_defaults_burn_captions_to_false(
+def test_preview_burns_captions_by_default(
+    client: TestClient, monkeypatch
+) -> None:
+    """Regression guard: the application burns captions unless told otherwise.
+
+    Burn-in used to default to off, so a plain request produced clips with valid
+    .srt sidecars but no captions in the video, while the job still reported
+    success.
+    """
+    import app.services.video_pipeline as pipeline_module
+
+    captured: dict = {}
+
+    def recording_run_job(job_id: str, **kwargs: Any):
+        captured.update(kwargs)
+        return kwargs["store"].get(job_id)
+
+    monkeypatch.setattr(pipeline_module, "run_job", recording_run_job)
+
+    response = client.post("/videos/preview", json={"path": "clip.mp4"})
+    assert response.status_code == 202
+    assert captured["burn_captions"] is True
+
+
+def test_preview_can_disable_burn_captions(
     client: TestClient, monkeypatch
 ) -> None:
     import app.services.video_pipeline as pipeline_module
@@ -178,6 +202,8 @@ def test_preview_defaults_burn_captions_to_false(
 
     monkeypatch.setattr(pipeline_module, "run_job", recording_run_job)
 
-    response = client.post("/videos/preview", json={"path": "clip.mp4"})
+    response = client.post(
+        "/videos/preview", json={"path": "clip.mp4", "burn_captions": False}
+    )
     assert response.status_code == 202
     assert captured["burn_captions"] is False

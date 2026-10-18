@@ -32,7 +32,15 @@ class PreviewRequest(BaseModel):
         ),
     )
     strategy: Literal["crop", "pad"] = "crop"
-    burn_captions: bool = False
+    burn_captions: bool = Field(
+        default=True,
+        description=(
+            "Burn the generated captions into each clip. On by default: the "
+            "pipeline always transcribes and writes .srt sidecars, so clips "
+            "without the burned-in text looked unsubtitled. Send false to "
+            "render clean clips and use the sidecars instead."
+        ),
+    )
 
 
 class PreviewResponse(BaseModel):
