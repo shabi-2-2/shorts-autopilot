@@ -5,8 +5,8 @@ from typing import AsyncGenerator
 from fastapi import FastAPI
 
 from app.config import load_dotenv_if_present
-from app.routers import videos
-from app.services import video_pipeline
+from app.routers import queue, videos
+from app.services import publishing, video_pipeline
 
 # Ensure environment variables from .env are loaded on startup.
 load_dotenv_if_present()
@@ -29,6 +29,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             len(recovered),
             [j.id for j in recovered],
         )
+    # Phase 5: a publishing worker that died mid-claim leaves an item in
+    # 'publishing' with a lease. Expired leases are failed (never auto-resumed),
+    # so they need an explicit retry, mirroring job recovery above.
+    released = publishing.release_stale_claims(store)
+    if released:
+        logger.warning(
+            "Failed %d publishing-queue item(s) whose lease expired: they need "
+            "an explicit retry.",
+            released,
+        )
     yield
 
 
@@ -40,6 +50,7 @@ app = FastAPI(
 )
 
 app.include_router(videos.router)
+app.include_router(queue.router)
 
 
 @app.get("/health")

@@ -307,6 +307,62 @@ password — never a personal Gmail account.
 This phase deliberately does **not** add YouTube OAuth, upload, scheduling, or
 any publishing behavior; approving a clip only records a decision.
 
+### Publishing queue (Phase 5)
+
+Phase 5 adds a durable, local **publishing queue** for approved clips. It is a
+pure bookkeeping layer: it records *which* approved clip should be published and
+*when*, and it is later consumed by the (future) YouTube Data API integration and
+orchestrated through n8n. It does **not** upload, publish, or schedule anything
+on YouTube, and there is no OAuth or analytics surface.
+
+The queue lives in its own `publishing_queue` table (additive; the `jobs` and
+`clip_approvals` tables are untouched), with `UNIQUE(job_id, clip_index)` so an
+item can never be duplicated, and it is gated on an existing `approved` decision.
+
+**Separation from approval.** Approval records a decision; enqueueing is a
+separate, explicit request. Repeated approve requests and repeated enqueue
+requests are both idempotent. Email delivery is **not** a prerequisite: a valid
+approval is enough to enqueue even if the review email failed to send.
+
+**States and transitions.**
+
+- `queued` → `scheduled` | `publishing` | `cancelled`
+- `scheduled` → `queued` | `scheduled` | `publishing` | `cancelled`
+- `publishing` → `published` | `failed` | `queued` (a released stale lease)
+- `failed` → `queued` | `scheduled` | `cancelled`
+- `published`, `cancelled` → terminal
+
+`queued` is ready now; `scheduled` has a future `scheduled_for`. `publishing`
+holds a lease (`claimed_by`, `lease_expires_at`); a lease that expires (e.g. a
+worker crash) is failed on startup and needs an explicit retry — it is never
+auto-resumed, mirroring job recovery. `attempt_count` and a **sanitized**
+`last_error` (no paths, no credentials) are recorded on failures.
+
+**Eligibility.** Only a clip with an `approved` decision can be queued; pending,
+rejected, unknown, or missing-approval clips are refused. The rendered MP4 must
+exist when it is enqueued and again when a future publishing step claims it —
+if it vanished, the claim fails the item instead of publishing a missing file.
+The artifact path is resolved server-side from the job's own metadata; the API
+never accepts a path and never returns one (responses expose only the file name
+and whether it is present).
+
+**Concurrency.** Every state change is a single atomic conditional `UPDATE`, and
+claiming uses a conditional `UPDATE … WHERE id = (SELECT …)` with a unique claim
+token, so two workers can never claim the same item.
+
+**Endpoints** (there is deliberately no publish/upload endpoint):
+
+- `GET /publishing/queue` — list, filtered by `status`/`job_id`, paginated.
+- `POST /publishing/queue` — enqueue an approved clip (`201` new, `200` if it
+  already exists).
+- `GET /publishing/queue/{item_id}` — one item.
+- `POST /publishing/queue/{item_id}/schedule` — schedule/reschedule (`scheduled_for`),
+  or unschedule with `null`.
+- `POST /publishing/queue/{item_id}/cancel` — cancel a queued/scheduled/failed item.
+- `POST /publishing/queue/{item_id}/retry` — return a failed item to the queue.
+
+Invalid transitions return `409`; missing jobs/items `404`; bad timestamps `400`.
+
 ## Project layout
 
 ```
@@ -315,9 +371,10 @@ app/            FastAPI application package
   main.py         App + health endpoint
   routers/videos.py   POST /videos/preview, GET /videos/jobs/{id},
                       approval review/approve/reject/notify routes
+  routers/queue.py    Publishing-queue routes under /publishing/queue
   services/       media, paths, transcription, edit_planner, framing,
                   frame_sampler, framing_planner, renderer, video_pipeline,
-                  approvals, gemini_client, gemini_models
+                  approvals, publishing, gemini_client, gemini_models
 scripts/        Manual diagnostics (Gemini)
 tests/          Pytest test suite
 data/incoming/  Source videos (git-ignored, you provide them)

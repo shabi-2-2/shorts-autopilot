@@ -47,6 +47,18 @@ from app.services.framing_planner import (
     plan_clip_framing,
 )
 from app.services.media import MediaInfo, extract_audio, probe_media
+from app.services.publishing import (
+    QUEUE_CANCELLED,
+    QUEUE_FAILED,
+    QUEUE_PUBLISHED,
+    QUEUE_PUBLISHING,
+    QUEUE_QUEUED,
+    QUEUE_SCHEDULED,
+    InvalidQueueTransition,
+    NotApprovedError,
+    PublishQueueItem,
+    QueueItemNotFoundError,
+)
 from app.services.renderer import (
     CaptionCue,
     RenderOptions,
@@ -322,6 +334,47 @@ class JobStore:
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_clip_approvals_job "
                     "ON clip_approvals(job_id);"
+                )
+                # Phase 5: the local publishing queue. Additive and independent
+                # of jobs/clip_approvals, so existing databases are untouched.
+                # The absolute artifact path is stored only for the future
+                # uploader; the API never returns it. UNIQUE(job_id, clip_index)
+                # makes enqueueing idempotent.
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS publishing_queue (
+                        id TEXT PRIMARY KEY,
+                        job_id TEXT NOT NULL,
+                        clip_index INTEGER NOT NULL,
+                        output_path TEXT NOT NULL,
+                        title TEXT NOT NULL DEFAULT '',
+                        description TEXT,
+                        hashtags TEXT,
+                        status TEXT NOT NULL DEFAULT 'queued',
+                        scheduled_for REAL,
+                        attempt_count INTEGER NOT NULL DEFAULT 0,
+                        last_error TEXT,
+                        claimed_at REAL,
+                        claimed_by TEXT,
+                        lease_expires_at REAL,
+                        published_at REAL,
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL,
+                        UNIQUE (job_id, clip_index)
+                    );
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_publishing_queue_status "
+                    "ON publishing_queue(status);"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_publishing_queue_due "
+                    "ON publishing_queue(status, scheduled_for);"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_publishing_queue_job "
+                    "ON publishing_queue(job_id);"
                 )
         except sqlite3.DatabaseError as exc:
             raise JobStoreCorruptError(
@@ -843,6 +896,496 @@ class JobStore:
             approval,
             "This approval link is no longer valid.",
         )
+
+    # --- Phase 5: publishing queue ----------------------------------------
+    #
+    # A separate table and a separate dimension, exactly like ``clip_approvals``:
+    # nothing here ever writes to ``jobs`` or ``clip_approvals``. Every state
+    # change is a single conditional ``UPDATE`` (or a gated ``INSERT ... SELECT``)
+    # so concurrent workers can never claim the same item and duplicate enqueues
+    # can never create a second row.
+
+    _PUBLISH_COLUMNS = (
+        "id, job_id, clip_index, output_path, title, description, hashtags, "
+        "status, scheduled_for, attempt_count, last_error, claimed_at, claimed_by, "
+        "lease_expires_at, published_at, created_at, updated_at"
+    )
+
+    @staticmethod
+    def _row_to_publish_item(row: sqlite3.Row) -> PublishQueueItem:
+        hashtags: tuple[str, ...] = ()
+        raw_tags = row["hashtags"]
+        if raw_tags:
+            try:
+                decoded = json.loads(raw_tags)
+            except (json.JSONDecodeError, TypeError):
+                decoded = []
+            if isinstance(decoded, list):
+                hashtags = tuple(str(tag) for tag in decoded)
+        return PublishQueueItem(
+            item_id=row["id"],
+            job_id=row["job_id"],
+            clip_index=int(row["clip_index"]),
+            output_path=row["output_path"],
+            title=row["title"],
+            description=row["description"],
+            hashtags=hashtags,
+            status=row["status"],
+            scheduled_for=row["scheduled_for"],
+            attempt_count=int(row["attempt_count"]),
+            last_error=row["last_error"],
+            claimed_at=row["claimed_at"],
+            claimed_by=row["claimed_by"],
+            lease_expires_at=row["lease_expires_at"],
+            published_at=row["published_at"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def enqueue_publish_item(
+        self,
+        *,
+        job_id: str,
+        clip_index: int,
+        output_path: str,
+        title: str,
+        description: str | None,
+        hashtags: Any,
+        status: str,
+        scheduled_for: float | None,
+        now: float | None = None,
+    ) -> tuple[PublishQueueItem, bool]:
+        """Insert one queue item, gated on an approved approval row.
+
+        The ``INSERT ... SELECT ... WHERE EXISTS(...)`` makes "is it approved?"
+        and "insert it once" a single atomic statement, and the
+        ``ON CONFLICT(job_id, clip_index) DO NOTHING`` makes a repeat request a
+        no-op. Returns ``(item, created)``.
+        """
+        if status not in (QUEUE_QUEUED, QUEUE_SCHEDULED):
+            raise ValueError(f"Cannot enqueue directly into status {status!r}")
+
+        moment = time.time() if now is None else now
+        item_id = uuid.uuid4().hex
+        tags_json = json.dumps(list(hashtags)) if hashtags else None
+        conn = self._get_connection()
+        try:
+            with conn:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO publishing_queue (
+                        id, job_id, clip_index, output_path, title, description,
+                        hashtags, status, scheduled_for, attempt_count,
+                        last_error, claimed_at, claimed_by, lease_expires_at,
+                        published_at, created_at, updated_at
+                    )
+                    SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL,
+                           NULL, NULL, ?, ?
+                    WHERE EXISTS (
+                        SELECT 1 FROM clip_approvals
+                        WHERE job_id = ? AND clip_index = ? AND status = ?
+                    )
+                    ON CONFLICT(job_id, clip_index) DO NOTHING;
+                    """,
+                    (
+                        item_id,
+                        job_id,
+                        int(clip_index),
+                        output_path,
+                        title,
+                        description,
+                        tags_json,
+                        status,
+                        scheduled_for,
+                        moment,
+                        moment,
+                        job_id,
+                        int(clip_index),
+                        DECISION_APPROVED,
+                    ),
+                )
+                created = cursor.rowcount == 1
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreError(
+                f"Failed to enqueue job {job_id} clip {clip_index}: {exc}"
+            ) from exc
+
+        item = self.get_publish_item_by_clip(job_id, int(clip_index))
+        if item is None:
+            # No row and no insert: the approval was not (or no longer) present.
+            raise NotApprovedError(
+                f"Clip {clip_index} of job {job_id} is not approved; refusing to enqueue."
+            )
+        return item, created
+
+    def get_publish_item(self, item_id: str) -> PublishQueueItem | None:
+        conn = self._get_connection()
+        try:
+            row = conn.execute(
+                f"SELECT {self._PUBLISH_COLUMNS} FROM publishing_queue WHERE id = ?;",
+                (item_id,),
+            ).fetchone()
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreError(f"Failed to read queue item {item_id}: {exc}") from exc
+        return self._row_to_publish_item(row) if row is not None else None
+
+    def get_publish_item_by_clip(
+        self, job_id: str, clip_index: int
+    ) -> PublishQueueItem | None:
+        conn = self._get_connection()
+        try:
+            row = conn.execute(
+                f"SELECT {self._PUBLISH_COLUMNS} FROM publishing_queue "
+                "WHERE job_id = ? AND clip_index = ?;",
+                (job_id, int(clip_index)),
+            ).fetchone()
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreError(
+                f"Failed to read queue item for job {job_id}: {exc}"
+            ) from exc
+        return self._row_to_publish_item(row) if row is not None else None
+
+    def list_publish_items(
+        self,
+        *,
+        status: str | None = None,
+        job_id: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[PublishQueueItem]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if job_id is not None:
+            clauses.append("job_id = ?")
+            params.append(job_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        conn = self._get_connection()
+        try:
+            rows = conn.execute(
+                f"SELECT {self._PUBLISH_COLUMNS} FROM publishing_queue {where} "
+                "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?;",
+                (*params, int(limit), int(offset)),
+            ).fetchall()
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreError(f"Failed to list queue items: {exc}") from exc
+        return [self._row_to_publish_item(row) for row in rows]
+
+    def count_publish_items(
+        self, *, status: str | None = None, job_id: str | None = None
+    ) -> int:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if job_id is not None:
+            clauses.append("job_id = ?")
+            params.append(job_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        conn = self._get_connection()
+        try:
+            row = conn.execute(
+                f"SELECT COUNT(*) FROM publishing_queue {where};", tuple(params)
+            ).fetchone()
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreError(f"Failed to count queue items: {exc}") from exc
+        return int(row[0]) if row is not None else 0
+
+    def schedule_publish_item(
+        self,
+        item_id: str,
+        *,
+        scheduled_for: float | None,
+        now: float | None = None,
+    ) -> PublishQueueItem:
+        """Atomically move a queued/scheduled item to scheduled or queued."""
+        moment = time.time() if now is None else now
+        target = QUEUE_SCHEDULED if scheduled_for is not None else QUEUE_QUEUED
+        conn = self._get_connection()
+        try:
+            with conn:
+                cursor = conn.execute(
+                    """
+                    UPDATE publishing_queue
+                    SET status = ?, scheduled_for = ?, updated_at = ?
+                    WHERE id = ? AND status IN (?, ?);
+                    """,
+                    (
+                        target,
+                        scheduled_for,
+                        moment,
+                        item_id,
+                        QUEUE_QUEUED,
+                        QUEUE_SCHEDULED,
+                    ),
+                )
+                changed = cursor.rowcount
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreError(f"Failed to schedule queue item {item_id}: {exc}") from exc
+
+        item = self.get_publish_item(item_id)
+        if item is None:
+            raise QueueItemNotFoundError(f"Unknown queue item: {item_id}")
+        if changed == 0:
+            raise InvalidQueueTransition(
+                f"Cannot schedule a {item.status!r} queue item."
+            )
+        return item
+
+    def cancel_publish_item(
+        self, item_id: str, *, now: float | None = None
+    ) -> PublishQueueItem:
+        """Atomically cancel a queued, scheduled, or failed item."""
+        moment = time.time() if now is None else now
+        conn = self._get_connection()
+        try:
+            with conn:
+                cursor = conn.execute(
+                    """
+                    UPDATE publishing_queue
+                    SET status = ?, updated_at = ?
+                    WHERE id = ? AND status IN (?, ?, ?);
+                    """,
+                    (
+                        QUEUE_CANCELLED,
+                        moment,
+                        item_id,
+                        QUEUE_QUEUED,
+                        QUEUE_SCHEDULED,
+                        QUEUE_FAILED,
+                    ),
+                )
+                changed = cursor.rowcount
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreError(f"Failed to cancel queue item {item_id}: {exc}") from exc
+
+        item = self.get_publish_item(item_id)
+        if item is None:
+            raise QueueItemNotFoundError(f"Unknown queue item: {item_id}")
+        if changed == 0:
+            raise InvalidQueueTransition(f"Cannot cancel a {item.status!r} queue item.")
+        return item
+
+    def retry_publish_item(
+        self, item_id: str, *, now: float | None = None
+    ) -> PublishQueueItem:
+        """Atomically return a failed item to queued/scheduled and clear the claim."""
+        moment = time.time() if now is None else now
+        existing = self.get_publish_item(item_id)
+        if existing is None:
+            raise QueueItemNotFoundError(f"Unknown queue item: {item_id}")
+        target = (
+            QUEUE_SCHEDULED
+            if existing.scheduled_for is not None and existing.scheduled_for > moment
+            else QUEUE_QUEUED
+        )
+        conn = self._get_connection()
+        try:
+            with conn:
+                cursor = conn.execute(
+                    """
+                    UPDATE publishing_queue
+                    SET status = ?, last_error = NULL, claimed_at = NULL,
+                        claimed_by = NULL, lease_expires_at = NULL, updated_at = ?
+                    WHERE id = ? AND status = ?;
+                    """,
+                    (target, moment, item_id, QUEUE_FAILED),
+                )
+                changed = cursor.rowcount
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreError(f"Failed to retry queue item {item_id}: {exc}") from exc
+
+        if changed == 0:
+            raise InvalidQueueTransition(
+                f"Cannot retry a {existing.status!r} queue item."
+            )
+        item = self.get_publish_item(item_id)
+        if item is None:  # pragma: no cover - row cannot vanish mid-statement
+            raise JobStoreError(f"Queue item {item_id} vanished after retry")
+        return item
+
+    def _claim_publish_item(
+        self,
+        *,
+        item_id: str | None,
+        worker: str,
+        lease_seconds: int,
+        now: float,
+    ) -> PublishQueueItem | None:
+        """Shared atomic claim. One conditional UPDATE, one unique claim token."""
+        claim_token = f"{worker}#{uuid.uuid4().hex}"
+        lease_expires_at = now + max(1, int(lease_seconds))
+
+        if item_id is None:
+            selector = (
+                "id = ("
+                "SELECT id FROM publishing_queue "
+                "WHERE status IN (?, ?) "
+                "AND (scheduled_for IS NULL OR scheduled_for <= ?) "
+                "ORDER BY COALESCE(scheduled_for, created_at) ASC, created_at ASC "
+                "LIMIT 1)"
+            )
+            where_params: tuple[Any, ...] = (QUEUE_QUEUED, QUEUE_SCHEDULED, now)
+        else:
+            selector = "id = ?"
+            where_params = (item_id,)
+
+        conn = self._get_connection()
+        try:
+            with conn:
+                cursor = conn.execute(
+                    f"""
+                    UPDATE publishing_queue
+                    SET status = ?, claimed_at = ?, claimed_by = ?,
+                        lease_expires_at = ?, attempt_count = attempt_count + 1,
+                        last_error = NULL, updated_at = ?
+                    WHERE {selector} AND status IN (?, ?)
+                      AND (scheduled_for IS NULL OR scheduled_for <= ?);
+                    """,
+                    (
+                        QUEUE_PUBLISHING,
+                        now,
+                        claim_token,
+                        lease_expires_at,
+                        now,
+                        *where_params,
+                        QUEUE_QUEUED,
+                        QUEUE_SCHEDULED,
+                        now,
+                    ),
+                )
+                changed = cursor.rowcount
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreError(f"Failed to claim queue item: {exc}") from exc
+
+        if changed == 0:
+            return None
+        row = conn.execute(
+            f"SELECT {self._PUBLISH_COLUMNS} FROM publishing_queue WHERE claimed_by = ?;",
+            (claim_token,),
+        ).fetchone()
+        return self._row_to_publish_item(row) if row is not None else None
+
+    def claim_publish_item(
+        self,
+        item_id: str,
+        *,
+        worker: str,
+        lease_seconds: int = 900,
+        now: float | None = None,
+    ) -> PublishQueueItem | None:
+        return self._claim_publish_item(
+            item_id=item_id,
+            worker=worker,
+            lease_seconds=lease_seconds,
+            now=time.time() if now is None else now,
+        )
+
+    def claim_next_publish_item(
+        self,
+        *,
+        worker: str,
+        lease_seconds: int = 900,
+        now: float | None = None,
+    ) -> PublishQueueItem | None:
+        return self._claim_publish_item(
+            item_id=None,
+            worker=worker,
+            lease_seconds=lease_seconds,
+            now=time.time() if now is None else now,
+        )
+
+    def complete_publish_item(
+        self, item_id: str, *, now: float | None = None
+    ) -> PublishQueueItem:
+        moment = time.time() if now is None else now
+        conn = self._get_connection()
+        try:
+            with conn:
+                cursor = conn.execute(
+                    """
+                    UPDATE publishing_queue
+                    SET status = ?, published_at = ?, lease_expires_at = NULL,
+                        last_error = NULL, updated_at = ?
+                    WHERE id = ? AND status = ?;
+                    """,
+                    (QUEUE_PUBLISHED, moment, moment, item_id, QUEUE_PUBLISHING),
+                )
+                changed = cursor.rowcount
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreError(
+                f"Failed to complete queue item {item_id}: {exc}"
+            ) from exc
+
+        if changed == 0:
+            raise InvalidQueueTransition(
+                f"Only a {QUEUE_PUBLISHING!r} queue item can be completed."
+            )
+        item = self.get_publish_item(item_id)
+        if item is None:  # pragma: no cover
+            raise JobStoreError(f"Queue item {item_id} vanished after completion")
+        return item
+
+    def fail_publish_item(
+        self, item_id: str, *, error: str, now: float | None = None
+    ) -> PublishQueueItem:
+        moment = time.time() if now is None else now
+        conn = self._get_connection()
+        try:
+            with conn:
+                cursor = conn.execute(
+                    """
+                    UPDATE publishing_queue
+                    SET status = ?, last_error = ?, lease_expires_at = NULL,
+                        claimed_at = NULL, claimed_by = NULL, updated_at = ?
+                    WHERE id = ? AND status = ?;
+                    """,
+                    (QUEUE_FAILED, error, moment, item_id, QUEUE_PUBLISHING),
+                )
+                changed = cursor.rowcount
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreError(f"Failed to fail queue item {item_id}: {exc}") from exc
+
+        item = self.get_publish_item(item_id)
+        if item is None:
+            raise QueueItemNotFoundError(f"Unknown queue item: {item_id}")
+        if changed == 0:
+            raise InvalidQueueTransition(
+                f"Only a {QUEUE_PUBLISHING!r} queue item can be marked failed."
+            )
+        return item
+
+    def release_stale_publish_claims(self, *, now: float | None = None) -> int:
+        """Fail items whose publishing lease has expired; return the count.
+
+        Mirrors job recovery: an interrupted worker's item does not silently
+        resume. It becomes ``failed`` and needs an explicit retry.
+        """
+        moment = time.time() if now is None else now
+        conn = self._get_connection()
+        try:
+            with conn:
+                cursor = conn.execute(
+                    """
+                    UPDATE publishing_queue
+                    SET status = ?, claimed_at = NULL, claimed_by = NULL,
+                        lease_expires_at = NULL,
+                        last_error = COALESCE(
+                            last_error,
+                            'Publishing lease expired before the worker finished.'
+                        ),
+                        updated_at = ?
+                    WHERE status = ? AND lease_expires_at IS NOT NULL
+                      AND lease_expires_at <= ?;
+                    """,
+                    (QUEUE_FAILED, moment, QUEUE_PUBLISHING, moment),
+                )
+                return cursor.rowcount
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreError(f"Failed to release stale queue claims: {exc}") from exc
 
     def close(self) -> None:
         """Close connections associated with this store."""

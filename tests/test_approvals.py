@@ -1007,8 +1007,13 @@ def test_approval_records_are_separate_from_the_job_lifecycle(tmp_path: Path) ->
     assert after.clips == before.clips
 
 
-def test_api_surface_has_no_upload_oauth_or_scheduling_routes() -> None:
-    """Phase 4 must not add publishing, OAuth, upload, or scheduling surfaces."""
+def test_api_surface_has_no_upload_oauth_or_publish_routes() -> None:
+    """Phase 4/5 surface: approval plus a publishing *queue*, but no uploads.
+
+    Phase 5 adds a local queue that only records approved clips. There is still
+    no endpoint that uploads, authenticates with OAuth, talks to YouTube, or
+    performs a publish action.
+    """
     paths = set(app.openapi()["paths"])
     assert paths == {
         "/health",
@@ -1018,10 +1023,16 @@ def test_api_surface_has_no_upload_oauth_or_scheduling_routes() -> None:
         "/videos/approvals/{token}",
         "/videos/approvals/{token}/approve",
         "/videos/approvals/{token}/reject",
+        "/publishing/queue",
+        "/publishing/queue/{item_id}",
+        "/publishing/queue/{item_id}/schedule",
+        "/publishing/queue/{item_id}/cancel",
+        "/publishing/queue/{item_id}/retry",
     }
     for path in paths:
         lowered = path.lower()
         assert not any(
-            banned in lowered
-            for banned in ("upload", "oauth", "youtube", "publish", "schedule")
+            banned in lowered for banned in ("upload", "oauth", "youtube")
         )
+        # No endpoint performs a publish/claim/upload action.
+        assert not lowered.endswith(("/publish", "/claim", "/upload"))
