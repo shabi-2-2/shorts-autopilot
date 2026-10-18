@@ -155,6 +155,30 @@ plain `ffmpeg` bottle may omit libass even though the library is installed; the
   The capability check inspects the same binary that renders, so `FFMPEG_PATH`
   is honored. Rendering with `burn_captions: false` always works.
 
+### Caption styling (Phase 3)
+
+Burned-in captions are styled for vertical short-form playback instead of using
+libass's defaults:
+
+- **Placement** — bottom-centred but lifted well clear of the Shorts UI overlay
+  band (bottom margin ≈ 18% of the frame height) with a ≈ 7% horizontal safe
+  margin on each side.
+- **Readability** — bold white text with a solid black outline and a soft,
+  semi-transparent shadow, so it stays legible over any footage.
+- **Wrapping** — cue text is pre-wrapped at word boundaries and long speech is
+  split into consecutive cues, so a caption never grows past one or two lines.
+  Split cues keep the segment's overall timing, divided in proportion to how
+  much text each chunk carries, so captions stay in sync with the speech.
+- **Scaling** — every value is expressed as a fraction of the output resolution
+  and converted to libass script units (measured: 1 unit = `height / 288`
+  vertically, `width / 384` horizontally), so the same styling looks right at
+  720x1280, 1080x1920, or anything else. See `caption_style_metrics()`.
+- The `.srt` sidecar carries the same line breaks as the burn-in, so it is
+  readable on its own.
+
+The knobs live in the `CAPTION_*` constants at the top of
+`app/services/renderer.py`.
+
 ## Project layout
 
 ```

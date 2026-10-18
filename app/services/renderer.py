@@ -10,6 +10,11 @@ Guarantees:
   Burn-in requires an ffmpeg build with libass; the capability check inspects
   the same binary that performs the render, the subtitle file is validated
   before FFmpeg runs, and a clip is never produced silently without captions.
+* Burned-in captions are styled for vertical short-form playback: they are
+  scaled from the output resolution, pushed above the bottom UI safe area,
+  inset from both sides, drawn as white text with a black outline and a soft
+  shadow, and pre-wrapped to one or two lines. The ``.srt`` sidecar is always
+  kept and carries the same line breaks.
 * Every FFmpeg call is an argument list with ``shell=False``. Subtitle paths and
   filter arguments are escaped, and no shell command is ever constructed from
   untrusted input.
@@ -43,6 +48,44 @@ DEFAULT_AUDIO_BITRATE = "128k"
 DEFAULT_RENDER_TIMEOUT = 900.0
 
 VALID_STRATEGIES = frozenset({"crop", "pad"})
+
+# --- Caption styling ------------------------------------------------------
+#
+# FFmpeg's ``subtitles`` filter hands SRT text to libass, which lays it out in
+# its default 384x288 "script" space and then scales that space onto the frame.
+# Measured against the libass-enabled build this project uses:
+#
+#     vertical:   1 script unit = output_height / 288 pixels (FontSize, MarginV)
+#     horizontal: 1 script unit = output_width  / 384 pixels (MarginL, MarginR)
+#
+# Every value below is therefore expressed as a fraction of the frame via those
+# bases. The *pixel* result then scales with the output resolution while the
+# numbers stay valid at any size, so a 720x1280 render looks like the 1080x1920
+# one. These are the values that put captions above the Shorts UI overlay band,
+# inset them from the edges, and keep them readable on any background.
+LIBASS_SCRIPT_HEIGHT = 288
+LIBASS_SCRIPT_WIDTH = 384
+
+CAPTION_FONT_NAME = "Arial"
+CAPTION_FONT_EM_RATIO = 0.065  # glyph em height / frame height (~125px at 1920)
+CAPTION_OUTLINE_EM_RATIO = 0.06  # outline thickness, relative to the em
+CAPTION_SHADOW_EM_RATIO = 0.022  # shadow offset, relative to the em
+CAPTION_MARGIN_V_RATIO = 0.18  # bottom safe margin / frame height (~346px at 1920)
+CAPTION_MARGIN_H_RATIO = 0.07  # left/right safe margin / frame width (~76px at 1080)
+CAPTION_SHADOW_ALPHA = "66"  # semi-transparent black shadow (ASS alpha)
+CAPTION_MAX_LINES = 2  # the wrap target: cues stay at one or two lines
+# Measured average glyph advance for English transcript text is ~0.40-0.45 em,
+# but lines of unusually wide characters (w/m/W) run well past that. The budget
+# uses the high end so a pre-wrapped line is not re-wrapped by libass, which is
+# the only way a caption could grow to a third line.
+CAPTION_AVG_CHAR_EM_RATIO = 0.52
+CAPTION_MIN_CHARS_PER_LINE = 8  # floor for extreme aspect ratios
+MIN_CAPTION_CUE_SECONDS = 0.6  # below this, chunks are merged instead of flashing
+
+# SGR/CSS-ish colour constants for the libass style (&HAABBGGRR).
+CAPTION_TEXT_COLOUR = "&H00FFFFFF"  # opaque white
+CAPTION_OUTLINE_COLOUR = "&H00000000"  # solid black
+CAPTION_SHADOW_COLOUR = f"&H{CAPTION_SHADOW_ALPHA}000000"  # soft black
 
 
 class RenderError(RuntimeError):
@@ -97,6 +140,76 @@ class RenderResult:
     captions_burned: bool
 
 
+def caption_style_metrics(options: RenderOptions | None = None) -> dict[str, float]:
+    """Resolution-derived caption values, in libass script units.
+
+    ``font_size``/``margin_v``/``margin_h`` are dimensionless script units that
+    libass scales onto the frame (see the constants block). ``outline`` and
+    ``shadow`` are relative to the font. ``max_chars_per_line`` is how many
+    average characters fit between the two horizontal margins, which is what
+    the SRT pre-wrapping uses. Everything here is a pure function of the output
+    size, so it can be asserted without running ffmpeg.
+    """
+    opts = options or RenderOptions()
+
+    font_size = max(1, round(CAPTION_FONT_EM_RATIO * LIBASS_SCRIPT_HEIGHT))
+    margin_v = max(0, round(CAPTION_MARGIN_V_RATIO * LIBASS_SCRIPT_HEIGHT))
+    margin_h = max(0, round(CAPTION_MARGIN_H_RATIO * LIBASS_SCRIPT_WIDTH))
+
+    em_px = font_size * opts.height / LIBASS_SCRIPT_HEIGHT
+    margin_px = margin_h * opts.width / LIBASS_SCRIPT_WIDTH
+    usable_px = max(opts.width - 2 * margin_px, 1.0)
+    advance_px = max(CAPTION_AVG_CHAR_EM_RATIO * em_px, 1.0)
+    chars_per_line = max(CAPTION_MIN_CHARS_PER_LINE, int(usable_px / advance_px))
+
+    return {
+        "font_size": float(font_size),
+        "outline": round(font_size * CAPTION_OUTLINE_EM_RATIO, 2),
+        "shadow": round(font_size * CAPTION_SHADOW_EM_RATIO, 2),
+        "margin_v": float(margin_v),
+        "margin_h": float(margin_h),
+        "max_chars_per_line": float(chars_per_line),
+    }
+
+
+def build_caption_style(options: RenderOptions | None = None) -> str:
+    """Build the libass ``force_style`` value (unescaped, comma separated).
+
+    Bottom-centred white text with a black outline and a soft shadow, lifted
+    above the Shorts UI band and inset from both sides. Kept unescaped so it can
+    be asserted directly; :func:`build_video_filter` escapes it for the graph.
+    """
+    metrics = caption_style_metrics(options)
+    return ",".join(
+        [
+            f"FontName={CAPTION_FONT_NAME}",
+            f"FontSize={metrics['font_size']:g}",
+            f"PrimaryColour={CAPTION_TEXT_COLOUR}",
+            f"SecondaryColour={CAPTION_TEXT_COLOUR}",
+            f"OutlineColour={CAPTION_OUTLINE_COLOUR}",
+            f"BackColour={CAPTION_SHADOW_COLOUR}",
+            "BorderStyle=1",  # outline drawn from OutlineColour, shadow from BackColour
+            "Bold=1",
+            f"Outline={metrics['outline']:g}",
+            f"Shadow={metrics['shadow']:g}",
+            "Alignment=2",  # bottom, horizontally centred
+            f"MarginL={metrics['margin_h']:g}",
+            f"MarginR={metrics['margin_h']:g}",
+            f"MarginV={metrics['margin_v']:g}",
+            "Spacing=0",
+            "WrapStyle=0",  # smart wrapping inside the margins
+            "ScaledBorderAndShadow=1",
+        ]
+    )
+
+
+# Derived from the default 1080x1920 output; used when no explicit width is
+# passed. Resolution changes at the same 9:16 aspect give the same value.
+DEFAULT_CAPTION_MAX_CHARS_PER_LINE = int(
+    caption_style_metrics(RenderOptions())["max_chars_per_line"]
+)
+
+
 def build_video_filter(options: RenderOptions, subtitle_path: Path | None) -> str:
     """Build the FFmpeg ``-vf`` filter chain (a single argv element).
 
@@ -126,8 +239,12 @@ def build_video_filter(options: RenderOptions, subtitle_path: Path | None) -> st
         chain += f",fps={options.fps}"
 
     if subtitle_path is not None:
+        # The style string is escaped for the filtergraph exactly like a path:
+        # its commas/colons/equals signs must not be read as filter or option
+        # separators (libass receives the unescaped value back).
         escaped = escape_filter_path(str(subtitle_path))
-        chain += f",subtitles=filename={escaped}"
+        style = escape_filter_path(build_caption_style(options))
+        chain += f",subtitles=filename={escaped}:force_style={style}"
 
     return chain
 
@@ -144,30 +261,154 @@ def escape_filter_path(path: str) -> str:
     return escaped
 
 
+def _group_words(text: str, max_chars: int) -> list[str]:
+    """Greedily group words into pieces of at most ``max_chars`` characters.
+
+    Shared by SRT line wrapping and by cue chunking: both need word-boundary
+    pieces that fit a width budget. A single word longer than the budget is
+    hard-split so a piece can never overflow the caption box. Whitespace is
+    expected to be collapsed already.
+    """
+    limit = max(1, int(max_chars))
+    pieces: list[str] = []
+    current = ""
+    for word in text.split():
+        if len(word) > limit:
+            if current:
+                pieces.append(current)
+                current = ""
+            while len(word) > limit:
+                pieces.append(word[:limit])
+                word = word[limit:]
+            current = word
+            continue
+        candidate = f"{current} {word}".strip()
+        if current and len(candidate) > limit:
+            pieces.append(current)
+            current = word
+        else:
+            current = candidate
+    if current:
+        pieces.append(current)
+    return pieces
+
+
+def wrap_caption_text(text: str, max_chars_per_line: int) -> list[str]:
+    """Wrap cue text into display lines at word boundaries.
+
+    Whitespace is collapsed first so newlines in transcript text cannot break
+    the SRT structure, word order is preserved, and each returned line fits the
+    budget. Returns ``[]`` for blank text.
+    """
+    collapsed = " ".join(text.split())
+    if not collapsed:
+        return []
+    return _group_words(collapsed, max(1, int(max_chars_per_line)))
+
+
+def _chunk_intervals(
+    chunks: Sequence[str], start: float, end: float
+) -> list[tuple[float, float]]:
+    """Divide ``[start, end]`` between chunks in proportion to their length.
+
+    Word-level timings are not available from Whisper, so a chunk that carries
+    that share of the segment's characters gets that share of its duration. The
+    chunks therefore still cover the exact interval the speaker was talking.
+    """
+    total = end - start
+    weights = [max(len(chunk), 1) for chunk in chunks]
+    weight_sum = sum(weights)
+
+    intervals: list[tuple[float, float]] = []
+    cursor = start
+    for index, weight in enumerate(weights):
+        if index == len(weights) - 1:
+            chunk_end = end
+        else:
+            chunk_end = cursor + total * weight / weight_sum
+        intervals.append((cursor, chunk_end))
+        cursor = chunk_end
+    return intervals
+
+
+def _merge_short_chunks(chunks: list[str], *, total: float) -> list[str]:
+    """Merge chunks that would flash by in less than the minimum duration.
+
+    A short clip can leave a one-word chunk with almost no screen time; merging
+    it into a neighbour keeps the caption readable rather than flickering. The
+    text is never dropped, only regrouped.
+    """
+    merged = list(chunks)
+    while len(merged) > 1:
+        weights = [max(len(chunk), 1) for chunk in merged]
+        weight_sum = sum(weights)
+        too_short = next(
+            (
+                index
+                for index, weight in enumerate(weights)
+                if total * weight / weight_sum < MIN_CAPTION_CUE_SECONDS
+            ),
+            None,
+        )
+        if too_short is None:
+            break
+        neighbour = too_short - 1 if too_short > 0 else 1
+        low, high = min(too_short, neighbour), max(too_short, neighbour)
+        merged[low : high + 1] = [" ".join(merged[low : high + 1])]
+    return merged
+
+
 def build_caption_cues(
-    segments: Sequence[TranscriptSegment], start: float, end: float
+    segments: Sequence[TranscriptSegment],
+    start: float,
+    end: float,
+    *,
+    max_chars_per_line: int | None = None,
 ) -> list[CaptionCue]:
     """Project transcript segments into clip-relative caption cues.
 
     Only segments overlapping the clip are kept; times are shifted so the
     first moment of the clip is 0.0.
+
+    Text is wrapped to display lines first and those lines are then grouped into
+    cues of at most :data:`CAPTION_MAX_LINES`, so a burned caption can never
+    grow past one or two lines. A segment that needs several cues has its time
+    divided between them in proportion to their length, so the chunks still
+    cover the interval the speaker was talking and stay in sync. No word is
+    invented, dropped, or reordered. Pass ``max_chars_per_line`` (from
+    :func:`caption_style_metrics`) to match a non-default output aspect ratio.
     """
+    line_width = int(max_chars_per_line or DEFAULT_CAPTION_MAX_CHARS_PER_LINE)
     cues: list[CaptionCue] = []
     for seg in segments:
         seg_start = max(seg.start, start)
         seg_end = min(seg.end, end)
         if seg_end <= seg_start:
             continue
-        text = seg.text.strip()
+        text = " ".join(seg.text.split())
         if not text:
             continue
-        cues.append(
-            CaptionCue(
-                start=round(seg_start - start, 3),
-                end=round(seg_end - start, 3),
-                text=text,
+
+        lines = wrap_caption_text(text, line_width)
+        groups = [
+            lines[index : index + CAPTION_MAX_LINES]
+            for index in range(0, len(lines), CAPTION_MAX_LINES)
+        ]
+        chunks = [" ".join(group) for group in groups]
+        if len(chunks) > 1:
+            chunks = _merge_short_chunks(chunks, total=seg_end - seg_start)
+            times = _chunk_intervals(chunks, seg_start, seg_end)
+        else:
+            times = [(seg_start, seg_end)]
+
+        for chunk, (chunk_start, chunk_end) in zip(chunks, times):
+            cues.append(
+                CaptionCue(
+                    start=round(chunk_start - start, 3),
+                    end=round(chunk_end - start, 3),
+                    text=chunk,
+                )
             )
-        )
     return cues
 
 
@@ -182,16 +423,28 @@ def format_srt_timestamp(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
 
 
-def write_srt(cues: Sequence[CaptionCue], destination: Path | str) -> Path:
-    """Write cues to an SRT file and return its path."""
+def write_srt(
+    cues: Sequence[CaptionCue],
+    destination: Path | str,
+    *,
+    max_chars_per_line: int | None = None,
+) -> Path:
+    """Write cues to an SRT file and return its path.
+
+    Cue text is pre-wrapped at word boundaries for the output resolution, so the
+    sidecar is tidy on its own and the burned-in captions honour the same line
+    breaks instead of relying on libass's fallback wrapping. The wrap width
+    targets one or two lines per cue.
+    """
     dest = Path(destination)
     dest.parent.mkdir(parents=True, exist_ok=True)
+    line_width = int(max_chars_per_line or DEFAULT_CAPTION_MAX_CHARS_PER_LINE)
 
     blocks: list[str] = []
     for index, cue in enumerate(cues, start=1):
-        # Subtitle text is content, not a command; only newlines must be
-        # collapsed so they cannot break the SRT structure.
-        text = " ".join(cue.text.split())
+        # Subtitle text is content, not a command; whitespace is collapsed and
+        # re-wrapped so it cannot break the SRT structure.
+        text = "\n".join(wrap_caption_text(cue.text, line_width))
         end = cue.end if cue.end > cue.start else cue.start + 0.5
         blocks.append(
             f"{index}\n"
@@ -322,7 +575,11 @@ def render_clip(
     out.parent.mkdir(parents=True, exist_ok=True)
 
     if caption_cues:
-        caption_path = write_srt(caption_cues, out.with_suffix(".srt"))
+        caption_path = write_srt(
+            caption_cues,
+            out.with_suffix(".srt"),
+            max_chars_per_line=int(caption_style_metrics(opts)["max_chars_per_line"]),
+        )
 
     if opts.burn_captions:
         if not caption_cues:

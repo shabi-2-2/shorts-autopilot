@@ -11,17 +11,22 @@ and no whisper model. They never call Gemini and never touch the network.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 
 import pytest
 
 from app.services.media import ffmpeg_has_filter, probe_media
 from app.services.renderer import (
+    CAPTION_MAX_LINES,
     CaptionBurnUnsupportedError,
     CaptionCue,
     RenderOptions,
+    build_caption_cues,
     render_clip,
+    write_srt,
 )
+from app.services.transcription import TranscriptSegment
 
 pytestmark = pytest.mark.integration
 
@@ -256,6 +261,171 @@ def test_burn_captions_renders_visible_subtitle(tmp_path) -> None:
     assert burned_inside != burned_outside, "caption not visible inside the cue"
     assert burned_inside != plain_inside, "caption pixels were not added"
     assert burned_outside == plain_outside, "caption leaked outside the cue"
+
+
+def _ink_box(ffmpeg: str, clip, at: float) -> tuple[int, int, int, int] | None:
+    """Bounding box of the only non-black content: the caption ink.
+
+    ``cropdetect`` reports the box of pixels brighter than ``limit``; on a solid
+    black source that is exactly the burned-in text. Returns ``None`` when a
+    frame carries no ink at all.
+    """
+    proc = subprocess.run(
+        [ffmpeg, "-hide_banner", "-loglevel", "info", "-ss", f"{at}", "-t", "0.2",
+         "-i", str(clip), "-vf", "cropdetect=limit=16:round=2:reset=0",
+         "-f", "null", "-"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    for line in reversed(proc.stderr.splitlines()):
+        match = re.search(r"crop=(\d+):(\d+):(\d+):(\d+)", line)
+        if match:
+            width, height, x, y = (int(value) for value in match.groups())
+            if width > 0 and height > 0:
+                return width, height, x, y
+    return None
+
+
+def _bottom_gap(box: tuple[int, int, int, int]) -> int:
+    width, height, x, y = box
+    return 1920 - (y + height)
+
+
+@requires_ffmpeg
+@requires_caption_support
+def test_burned_captions_clear_the_bottom_ui_band(tmp_path) -> None:
+    """Captions must sit above the Shorts overlay, inset from both edges."""
+    ffmpeg = _caption_capable_ffmpeg()
+    assert ffmpeg is not None
+
+    source = tmp_path / "solid.mp4"
+    _make_solid_source(source, ffmpeg, seconds=4)
+    info = probe_media(source)
+
+    result = render_clip(
+        source,
+        0.0,
+        4.0,
+        tmp_path / "captioned.mp4",
+        options=RenderOptions(burn_captions=True),
+        caption_cues=[CaptionCue(start=0.5, end=2.5, text="SUBTITLE VISIBLE")],
+        source_info=info,
+        ffmpeg_path=ffmpeg,
+    )
+    assert result.captions_burned is True
+
+    box = _ink_box(ffmpeg, result.output_path, 1.5)
+    assert box is not None, "no caption ink was found inside the cue"
+    width, height, x, y = box
+
+    # The libass default style left the text ~70px above the frame edge, inside
+    # the overlay band; the styled captions clear it.
+    assert _bottom_gap(box) >= 300
+    # Horizontal safe margins on both sides.
+    assert x >= 60
+    assert (1080 - (x + width)) >= 60
+    # One or two readable lines, never a wall of text.
+    assert 60 <= height <= 320
+
+
+@requires_ffmpeg
+@requires_caption_support
+def test_caption_style_is_lifted_above_the_libass_default(tmp_path) -> None:
+    """Regression guard for the placement root cause.
+
+    The old code passed ``subtitles=filename=...`` with no style override, so
+    libass's default placed the text at the very bottom edge. The styled filter
+    must move the same cue clearly higher.
+    """
+    ffmpeg = _caption_capable_ffmpeg()
+    assert ffmpeg is not None
+
+    source = tmp_path / "solid.mp4"
+    _make_solid_source(source, ffmpeg, seconds=3)
+    info = probe_media(source)
+    cues = [CaptionCue(start=0.5, end=2.5, text="SUBTITLE VISIBLE")]
+
+    styled = render_clip(
+        source,
+        0.0,
+        3.0,
+        tmp_path / "styled.mp4",
+        options=RenderOptions(burn_captions=True),
+        caption_cues=cues,
+        source_info=info,
+        ffmpeg_path=ffmpeg,
+    )
+
+    # Reproduce the previous behaviour: the same SRT, no force_style.
+    srt = write_srt(cues, tmp_path / "plain.srt")
+    plain = tmp_path / "plain.mp4"
+    proc = subprocess.run(
+        [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+         "-f", "lavfi", "-i", "color=c=black:s=1080x1920:r=30:d=3",
+         "-vf", f"subtitles=filename={srt}",
+         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(plain)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    styled_box = _ink_box(ffmpeg, styled.output_path, 1.5)
+    plain_box = _ink_box(ffmpeg, plain, 1.5)
+    assert styled_box is not None and plain_box is not None
+    assert _bottom_gap(styled_box) > _bottom_gap(plain_box) + 200
+
+
+@requires_ffmpeg
+@requires_caption_support
+def test_captions_are_wrapped_to_at_most_two_lines(tmp_path) -> None:
+    """Long speech becomes several cues, each burning in one or two lines."""
+    ffmpeg = _caption_capable_ffmpeg()
+    assert ffmpeg is not None
+
+    source = tmp_path / "solid.mp4"
+    _make_solid_source(source, ffmpeg, seconds=8)
+    info = probe_media(source)
+
+    segments = [
+        TranscriptSegment(
+            start=0.5,
+            end=6.0,
+            text="Well, see, I got drunk, and then got my picture taken, so that way",
+        )
+    ]
+    cues = build_caption_cues(segments, 0.0, 8.0)
+    assert len(cues) > 1, "expected the long segment to be split into chunks"
+
+    result = render_clip(
+        source,
+        0.0,
+        8.0,
+        tmp_path / "captioned.mp4",
+        options=RenderOptions(burn_captions=True),
+        caption_cues=cues,
+        source_info=info,
+        ffmpeg_path=ffmpeg,
+    )
+
+    # The sidecar keeps the same one-or-two-line structure as the burn-in.
+    assert result.caption_path is not None
+    blocks = [b for b in result.caption_path.read_text().split("\n\n") if b.strip()]
+    assert len(blocks) == len(cues)
+    for block in blocks:
+        lines = block.splitlines()[2:]
+        assert 1 <= len(lines) <= CAPTION_MAX_LINES
+
+    # And so do the burned pixels: one line of ink is ~104px, two ~230px, three
+    # would be ~356px, so this rejects any re-wrapping to a third line.
+    for cue in cues:
+        box = _ink_box(ffmpeg, result.output_path, (cue.start + cue.end) / 2)
+        assert box is not None, f"no ink for cue {cue.text!r}"
+        assert box[1] <= 320, f"cue {cue.text!r} wrapped to more than two lines"
 
 
 @requires_ffmpeg

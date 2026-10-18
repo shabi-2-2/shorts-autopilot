@@ -10,6 +10,7 @@ import pytest
 from app.services import renderer as rd
 from app.services.media import MediaInfo, MediaToolTimeoutError
 from app.services.renderer import (
+    CAPTION_MAX_LINES,
     CaptionBurnUnsupportedError,
     CaptionCue,
     InvalidRenderRequestError,
@@ -17,12 +18,15 @@ from app.services.renderer import (
     RenderOutputError,
     RenderError,
     build_caption_cues,
+    build_caption_style,
     build_ffmpeg_args,
     build_video_filter,
+    caption_style_metrics,
     escape_filter_path,
     format_srt_timestamp,
     render_clip,
     validate_subtitle_file,
+    wrap_caption_text,
     write_srt,
 )
 from app.services.transcription import TranscriptSegment
@@ -136,6 +140,74 @@ def test_build_caption_cues_projects_and_clips() -> None:
     assert cues[0].start == 0.0  # clipped to clip start
     assert cues[0].end == 2.0
     assert cues[1].start == 10.0
+
+
+def test_build_caption_cues_splits_long_segments_into_two_line_cues() -> None:
+    """A long segment becomes several 1-2 line cues that still cover its time."""
+    segments = [
+        TranscriptSegment(
+            start=10.0,
+            end=16.0,
+            text="Well, see, I got drunk, and then got my picture taken, so that way",
+        )
+    ]
+    cues = build_caption_cues(segments, 10.0, 20.0)
+
+    assert len(cues) > 1
+    for cue in cues:
+        # Every cue is at most two display lines wide.
+        assert len(wrap_caption_text(cue.text, 18)) <= CAPTION_MAX_LINES
+        assert 0.0 <= cue.start < cue.end <= 6.0
+    # No word is invented, dropped, or reordered.
+    assert " ".join(cue.text for cue in cues) == segments[0].text
+    # The chunks tile the segment exactly: same start, same end, no gaps.
+    assert cues[0].start == 0.0
+    assert cues[-1].end == 6.0
+    for previous, following in zip(cues, cues[1:]):
+        assert previous.end == following.start
+
+
+def test_build_caption_cues_shares_time_by_text_length() -> None:
+    """Longer chunks get proportionally more of the segment's time."""
+    text = "aaaa bbbb cccc dddd eeee ffff gggg hhhh"
+    segments = [TranscriptSegment(start=0.0, end=6.0, text=text)]
+    cues = build_caption_cues(segments, 0.0, 6.0)
+
+    assert len(cues) == 2
+    first, second = cues
+    assert " ".join(cue.text for cue in cues) == text
+    # One time span per chunk, sized by that chunk's share of the characters.
+    assert (first.start, second.end) == (0.0, 6.0)
+    assert second.start == first.end
+    expected_ratio = len(first.text) / len(second.text)
+    ratio = (first.end - first.start) / (second.end - second.start)
+    assert ratio == pytest.approx(expected_ratio, rel=0.02)
+
+
+def test_build_caption_cues_keeps_short_segments_as_one_cue() -> None:
+    segments = [TranscriptSegment(start=0.0, end=2.0, text="short enough")]
+    cues = build_caption_cues(segments, 0.0, 10.0)
+    assert len(cues) == 1
+    assert cues[0].text == "short enough"
+    assert (cues[0].start, cues[0].end) == (0.0, 2.0)
+
+
+def test_build_caption_cues_merges_chunks_too_short_to_read() -> None:
+    """A cramped segment keeps every word and never produces flash-length cues."""
+    text = "wonderfully beautifully interestingly deliciously"
+    segments = [TranscriptSegment(start=0.0, end=1.2, text=text)]
+    cues = build_caption_cues(segments, 0.0, 1.2)
+    assert len(cues) == 1
+    assert cues[0].text == text
+    assert (cues[0].start, cues[0].end) == (0.0, 1.2)
+
+
+def test_build_caption_cues_respects_the_wrap_width_argument() -> None:
+    segments = [TranscriptSegment(start=0.0, end=4.0, text="alpha beta gamma delta")]
+    wide = build_caption_cues(segments, 0.0, 4.0, max_chars_per_line=40)
+    narrow = build_caption_cues(segments, 0.0, 4.0, max_chars_per_line=8)
+    assert len(wide) == 1
+    assert len(narrow) > 1
 
 
 def test_format_srt_timestamp() -> None:
@@ -436,6 +508,45 @@ def test_burn_captions_passes_ffmpeg_path_to_capability_check(monkeypatch, tmp_p
     assert captured["kwargs"]["ffmpeg_path"] == "/opt/custom/ffmpeg"
 
 
+def test_srt_sidecar_uses_the_resolved_wrap_width(monkeypatch, tmp_path: Path) -> None:
+    """The sidecar and the burned captions must wrap at the same width."""
+    src = tmp_path / "clip.mp4"
+    src.write_bytes(b"data")
+    out = tmp_path / "out.mp4"
+    captured: dict = {}
+    _render_env(monkeypatch, out, captured)
+    # The fake render reports the square geometry these options request.
+    monkeypatch.setattr(
+        rd,
+        "probe_media",
+        lambda p: MediaInfo(
+            path=Path(p), duration=10.0, width=1080, height=1080, has_video=True, has_audio=True
+        ),
+    )
+
+    seen: dict = {}
+
+    def fake_write_srt(cues, dest, *, max_chars_per_line=None):
+        seen["max_chars_per_line"] = max_chars_per_line
+        return write_srt(cues, dest)
+
+    monkeypatch.setattr(rd, "write_srt", fake_write_srt)
+
+    render_clip(
+        src,
+        1.0,
+        11.0,
+        out,
+        options=RenderOptions(width=1080, height=1080),
+        caption_cues=_cues(),
+        source_info=_info(),
+    )
+
+    assert seen["max_chars_per_line"] == caption_style_metrics(
+        RenderOptions(width=1080, height=1080)
+    )["max_chars_per_line"]
+
+
 def test_without_burn_captions_no_subtitles_filter(monkeypatch, tmp_path: Path) -> None:
     src = tmp_path / "clip.mp4"
     src.write_bytes(b"data")
@@ -465,7 +576,7 @@ def test_burn_captions_missing_subtitle_file_fails_safely(monkeypatch, tmp_path:
     out = tmp_path / "out.mp4"
     monkeypatch.setattr(rd, "ffmpeg_has_filter", lambda name, **kw: True)
     # Pretend the SRT was written but vanished before rendering.
-    monkeypatch.setattr(rd, "write_srt", lambda cues, dest: Path(dest))
+    monkeypatch.setattr(rd, "write_srt", lambda cues, dest, **kwargs: Path(dest))
 
     def must_not_run(*args, **kwargs):
         raise AssertionError("ffmpeg must not run with a missing subtitle file")
@@ -492,7 +603,7 @@ def test_burn_captions_empty_subtitle_file_fails_safely(monkeypatch, tmp_path: P
     out = tmp_path / "out.mp4"
     monkeypatch.setattr(rd, "ffmpeg_has_filter", lambda name, **kw: True)
 
-    def write_empty(cues, dest):
+    def write_empty(cues, dest, **kwargs):
         dest = Path(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text("", encoding="utf-8")
@@ -544,9 +655,159 @@ def test_validate_subtitle_file_accepts_valid_srt(tmp_path: Path) -> None:
 
 def test_subtitle_filter_arg_keeps_spaces_and_escapes_specials() -> None:
     chain = build_video_filter(RenderOptions(), Path("/tmp/sub dir/a b:c.srt"))
-    assert chain.endswith("subtitles=filename=/tmp/sub dir/a b\\:c.srt")
+    # Colon and space handling: colon escaped, space preserved literally.
+    assert "subtitles=filename=/tmp/sub dir/a b\\:c.srt" in chain
     escaped = escape_filter_path("/tmp/sub dir/a b:c.srt")
     assert escaped == "/tmp/sub dir/a b\\:c.srt"
+
+
+# --- Caption styling ------------------------------------------------------
+
+
+def test_caption_metrics_are_scaled_to_the_output_resolution() -> None:
+    """Style units stay constant while the pixels they map to scale."""
+    default = caption_style_metrics(RenderOptions())
+
+    # 1080x1920: libass scales 1 unit to height/288 (vertical) and width/384
+    # (horizontal), so these units are the intended pixel fractions.
+    assert default["font_size"] == 19
+    assert default["margin_v"] == 52
+    assert default["margin_h"] == 27
+    assert default["max_chars_per_line"] == 14
+    assert default["font_size"] * 1920 / 288 == pytest.approx(126.7, abs=0.1)
+    assert default["margin_v"] * 1920 / 288 == pytest.approx(346.7, abs=0.1)
+    assert default["margin_h"] * 1080 / 384 == pytest.approx(75.9, abs=0.1)
+
+    # The same 9:16 aspect at half the resolution keeps every value, so the
+    # rendered captions are proportionally identical.
+    half = caption_style_metrics(RenderOptions(width=720, height=1280))
+    assert half == default
+
+    # A different aspect ratio changes how much text fits between the margins.
+    square = caption_style_metrics(RenderOptions(width=1080, height=1080))
+    assert square["max_chars_per_line"] > default["max_chars_per_line"]
+
+
+def test_caption_metrics_fit_resolved_lines_in_the_safe_area() -> None:
+    """A pre-wrapped line must fit between the horizontal margins."""
+    metrics = caption_style_metrics(RenderOptions())
+    margin_px = metrics["margin_h"] * 1080 / 384
+    usable_px = 1080 - 2 * margin_px
+    em_px = metrics["font_size"] * 1920 / 288
+
+    # The wrap budget uses a conservative advance, so a full line of average
+    # text stays inside the box (that is what keeps cues at one or two lines).
+    assert metrics["max_chars_per_line"] * 0.45 * em_px < usable_px
+
+
+def test_caption_style_is_readable_white_on_black_with_safe_margins() -> None:
+    style = dict(
+        part.split("=", 1) for part in build_caption_style(RenderOptions()).split(",")
+    )
+
+    assert style["PrimaryColour"] == "&H00FFFFFF"  # opaque white text
+    assert style["OutlineColour"] == "&H00000000"  # solid black outline
+    assert style["BackColour"].startswith("&H") and style["BackColour"].endswith("000000")
+    assert style["BorderStyle"] == "1"
+    assert float(style["Outline"]) > 0
+    assert float(style["Shadow"]) > 0
+    # A soft (semi-transparent) shadow rather than a hard copy of the text.
+    assert style["BackColour"] not in ("&H00000000", "&HFF000000")
+    # Bottom-centred, lifted off the bottom edge and inset from both sides.
+    assert style["Alignment"] == "2"
+    assert float(style["MarginV"]) > 0
+    assert float(style["MarginL"]) > 0 and style["MarginL"] == style["MarginR"]
+    assert style["WrapStyle"] == "0"
+
+
+def test_caption_style_scales_with_the_output_height() -> None:
+    """Doubling the output keeps the units (and so the proportions) identical."""
+    small = caption_style_metrics(RenderOptions(width=1080, height=1920))
+    large = caption_style_metrics(RenderOptions(width=2160, height=3840))
+    assert small == large
+
+    # The same script units resolve to twice the pixels on the larger frame:
+    # that is how the styling scales to the output resolution.
+    small_px = small["font_size"] * 1920 / 288
+    large_px = large["font_size"] * 3840 / 288
+    assert large_px == pytest.approx(small_px * 2)
+
+
+def test_burn_in_filter_carries_escaped_style() -> None:
+    chain = build_video_filter(RenderOptions(burn_captions=True), Path("/tmp/caps.srt"))
+    assert ":force_style=" in chain
+
+    # The graph separator must not be swallowed by the style value: every comma
+    # and equals sign inside the style is escaped, and the style is present.
+    head, _, style = chain.partition(":force_style=")
+    assert style.replace("\\,", "").count(",") == 0  # no bare separators
+    assert "FontSize\\=19" in style
+    assert "MarginV\\=52" in style
+    assert "MarginL\\=27" in style
+    assert "PrimaryColour\\=&H00FFFFFF" in style
+    assert "Alignment\\=2" in style
+    # Only the filter chain's own separators remain unescaped before the filter.
+    assert head.count(",") == 3  # scale, crop, fps
+
+
+# --- Caption wrapping ----------------------------------------------------
+
+
+def test_wrap_caption_text_keeps_short_text_on_one_line() -> None:
+    assert wrap_caption_text("Hello there", 18) == ["Hello there"]
+
+
+def test_wrap_caption_text_collapses_whitespace_and_newlines() -> None:
+    assert wrap_caption_text("  Hello\n\n  world  ", 18) == ["Hello world"]
+
+
+def test_wrap_caption_text_returns_no_lines_for_blank_text() -> None:
+    assert wrap_caption_text("", 18) == []
+    assert wrap_caption_text("   \n ", 18) == []
+
+
+def test_wrap_caption_text_wraps_at_word_boundaries_within_budget() -> None:
+    text = "Well, see, I got drunk, and then got my picture taken,"
+    lines = wrap_caption_text(text, 18)
+    assert len(lines) > 1
+    assert all(len(line) <= 18 for line in lines)
+    # Wrapping only regroups words: nothing is added, dropped, or reordered.
+    assert " ".join(lines) == text
+    assert all(line == line.strip() and "  " not in line for line in lines)
+
+
+def test_wrap_caption_text_hard_splits_a_word_longer_than_the_budget() -> None:
+    lines = wrap_caption_text("supercalifragilisticexpialidocious now", 12)
+    assert lines == ["supercalifra", "gilisticexpi", "alidocious", "now"]
+
+
+def test_wrap_caption_text_never_exceeds_the_budget() -> None:
+    text = " ".join(["antidisestablishmentarianism"] * 3)
+    for width in (5, 8, 16):
+        assert all(len(line) <= width for line in wrap_caption_text(text, width))
+
+
+def test_write_srt_wraps_a_cue_onto_two_lines(tmp_path: Path) -> None:
+    cues = [CaptionCue(start=0.0, end=3.0, text="drunk, and then got my picture")]
+    content = write_srt(
+        cues, tmp_path / "caps.srt", max_chars_per_line=18
+    ).read_text(encoding="utf-8")
+    assert content == (
+        "1\n"
+        "00:00:00,000 --> 00:00:03,000\n"
+        "drunk, and then\n"
+        "got my picture\n"
+    )
+
+
+def test_write_srt_respects_an_explicit_wrap_width(tmp_path: Path) -> None:
+    cues = [CaptionCue(start=0.0, end=1.0, text="one two three four five")]
+    narrow = write_srt(cues, tmp_path / "narrow.srt", max_chars_per_line=7)
+    assert "one two\nthree\nfour\nfive" in narrow.read_text(encoding="utf-8")
+
+    wide = write_srt(cues, tmp_path / "wide.srt", max_chars_per_line=40)
+    assert "\none two three four five\n" in wide.read_text(encoding="utf-8")
+
 
 
 def test_srt_timestamps_are_clip_relative(tmp_path: Path) -> None:
