@@ -297,8 +297,11 @@ token and re-attempts only clips that are still pending.
 `APPROVAL_TOKEN_TTL_SECONDS`, `PUBLIC_BASE_URL`, `EMAIL_FROM` (defaults to
 `AUTOMATION_GMAIL_ADDRESS`), `EMAIL_TO`, `SMTP_HOST`, `SMTP_PORT`,
 `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_SECURITY` (`starttls`/`ssl`/`none`).
-Delivery uses the Python standard library (`smtplib`); no new dependency and no
-paid service. Point it at a **dedicated automation mailbox** with an app
+Delivery uses the Python standard library (`smtplib`) plus `certifi` for a
+portable CA bundle (macOS virtualenvs often lack a system trust store, which
+made STARTTLS fail with `CERTIFICATE_VERIFY_FAILED`). Certificate and hostname
+verification stay fully enabled — there is no unverified/bypass option — and no
+paid service is used. Point it at a **dedicated automation mailbox** with an app
 password — never a personal Gmail account.
 
 This phase deliberately does **not** add YouTube OAuth, upload, scheduling, or

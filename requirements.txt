@@ -1,8 +1,10 @@
 # Shorts Autopilot — runtime + test dependencies.
 # Pinned to the exact versions resolved during setup.
 # Phase 1 adds the official Gemini SDK and dotenv loading only.
-# Phase 4 sends approval email with the standard library (smtplib/email), so no
-# new dependency is added. Gmail / YouTube SDKs arrive in later phases.
+# Phase 4 sends approval email with the standard library (smtplib/email) plus
+# certifi for a portable CA bundle (macOS venvs often lack a system trust store,
+# which made SMTP STARTTLS fail with CERTIFICATE_VERIFY_FAILED).
+# Gmail / YouTube SDKs arrive in later phases.
 
 fastapi==0.143.3
 uvicorn==0.54.0
@@ -12,3 +14,6 @@ httpx==0.28.1
 # Phase 1: Gemini API integration (free tier only).
 google-genai==2.31.0
 python-dotenv==1.2.4
+
+# Phase 4: verified TLS for the approval SMTP transport (CA bundle only).
+certifi==2026.7.22

@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import re
 import smtplib
+import ssl
 import threading
 import time
+from email.message import EmailMessage
 from pathlib import Path
 
 import pytest
@@ -381,6 +383,161 @@ def test_unconfigured_transport_is_reported_as_a_failure(tmp_path: Path) -> None
     assert result.failed == 1
     assert "not configured" in result.outcomes[0].reason
     assert store.get_approval("job-1", 0).email_status == approvals.EMAIL_FAILED
+
+
+# --- TLS / certificate trust ---------------------------------------------------
+
+
+class _RecordingSmtp:
+    """Stand-in for ``smtplib.SMTP`` / ``SMTP_SSL`` that never touches the network."""
+
+    last: "_RecordingSmtp | None" = None
+
+    def __init__(self, host, port, timeout=None, context=None):
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+        self.initial_context = context
+        self.starttls_context = None
+        self.logged_in = None
+        self.sent: list[object] = []
+        _RecordingSmtp.last = self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def ehlo(self) -> None:
+        pass
+
+    def starttls(self, *, context=None) -> None:
+        self.starttls_context = context
+
+    def login(self, username, password) -> None:
+        self.logged_in = (username, password)
+
+    def send_message(self, message) -> None:
+        self.sent.append(message)
+
+
+class _TlsFailingSmtp(_RecordingSmtp):
+    """Simulates the macOS failure: STARTTLS cannot verify the server cert."""
+
+    def starttls(self, *, context=None) -> None:
+        self.starttls_context = context
+        raise ssl.SSLCertVerificationError(
+            1,
+            "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: "
+            "unable to get local issuer certificate",
+        )
+
+
+def _message() -> EmailMessage:
+    message = EmailMessage()
+    message["From"] = "automation@example.com"
+    message["To"] = "reviewer@example.com"
+    message["Subject"] = "review"
+    message["Message-ID"] = "<tls-test@example.com>"
+    message.set_content("hello")
+    return message
+
+
+def _assert_verified(context) -> None:
+    assert isinstance(context, ssl.SSLContext)
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname is True
+    # A real CA bundle was loaded, not an empty/undefined trust store.
+    assert context.cert_store_stats()["x509_ca"] > 0
+
+
+def test_starttls_receives_a_verified_ssl_context(monkeypatch) -> None:
+    monkeypatch.setattr(approvals.smtplib, "SMTP", _RecordingSmtp)
+
+    approvals.SmtpEmailSender(_config(smtp_security="starttls")).send(_message())
+
+    server = _RecordingSmtp.last
+    assert server is not None
+    _assert_verified(server.starttls_context)
+
+
+def test_smtp_ssl_receives_a_verified_ssl_context(monkeypatch) -> None:
+    monkeypatch.setattr(approvals.smtplib, "SMTP_SSL", _RecordingSmtp)
+
+    approvals.SmtpEmailSender(
+        _config(smtp_security="ssl", smtp_port=465)
+    ).send(_message())
+
+    server = _RecordingSmtp.last
+    assert server is not None
+    _assert_verified(server.initial_context)
+
+
+def test_verified_context_is_anchored_on_the_certifi_bundle(monkeypatch) -> None:
+    captured: dict[str, object] = {}
+    real = ssl.create_default_context
+
+    def spy(*args, **kwargs):
+        captured.update(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(approvals.ssl, "create_default_context", spy)
+    monkeypatch.setattr(approvals.smtplib, "SMTP", _RecordingSmtp)
+
+    approvals.SmtpEmailSender(_config()).send(_message())
+
+    # The fix: load certifi's maintained bundle instead of relying on the
+    # (absent) macOS/pyenv system trust store.
+    assert captured.get("cafile") == approvals.certifi.where()
+    assert Path(approvals.certifi.where()).is_file()
+
+
+def test_starttls_still_authenticates_and_sends(monkeypatch) -> None:
+    monkeypatch.setattr(approvals.smtplib, "SMTP", _RecordingSmtp)
+    sender = approvals.SmtpEmailSender(
+        _config(smtp_username="automation@example.com", smtp_password="app-only-pw")
+    )
+
+    message_id = sender.send(_message())
+
+    server = _RecordingSmtp.last
+    assert server is not None
+    assert server.logged_in == ("automation@example.com", "app-only-pw")
+    assert len(server.sent) == 1
+    assert message_id == "<tls-test@example.com>"
+
+
+def test_certificate_error_is_not_bypassed(monkeypatch) -> None:
+    monkeypatch.setattr(approvals.smtplib, "SMTP", _TlsFailingSmtp)
+
+    # Verification failure must surface, never be swallowed or downgraded.
+    with pytest.raises(ssl.SSLCertVerificationError):
+        approvals.SmtpEmailSender(_config()).send(_message())
+
+
+def test_certificate_error_is_reported_safely(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(approvals.smtplib, "SMTP", _TlsFailingSmtp)
+    store = _store(tmp_path)
+    job = _job([_clip(tmp_path, 0)])
+    config = _config(
+        smtp_username="automation@example.com", smtp_password="hunter2"
+    )
+
+    result = approvals.notify_job(
+        job, store=store, config=config, sender=approvals.SmtpEmailSender(config)
+    )
+
+    assert (result.sent, result.failed) == (0, 1)
+    reason = result.outcomes[0].reason
+    assert "CERTIFICATE_VERIFY_FAILED" in reason
+    assert "hunter2" not in reason  # the configured password never leaks
+    assert "automation@example.com" not in reason
+
+    row = store.get_approval("job-1", 0)
+    assert row.email_status == approvals.EMAIL_FAILED
+    assert "CERTIFICATE_VERIFY_FAILED" in (row.email_error or "")
+    assert row.message_id is None
 
 
 # --- decision lifecycle --------------------------------------------------------

@@ -17,6 +17,8 @@ Security properties
   requires ``status='pending' AND token_used_at IS NULL AND token_expires_at > now``,
   so concurrent or repeated requests can never both win.
 * Emails carry clip metadata only -- never local file paths, never the video.
+* Outbound SMTP uses TLS with full certificate and hostname verification against
+  the ``certifi`` CA bundle. Verification is never disabled or bypassed.
 * Tokens, passwords and authorization data are never logged.
 """
 
@@ -36,6 +38,8 @@ from email.utils import make_msgid
 from pathlib import Path
 from typing import Any, Iterable, Protocol
 from urllib.parse import quote
+
+import certifi
 
 logger = logging.getLogger(__name__)
 
@@ -348,9 +352,35 @@ class EmailSender(Protocol):
         ...
 
 
+def _verified_ssl_context() -> ssl.SSLContext:
+    """Build a TLS context that always trusts a portable CA bundle.
+
+    ``ssl.create_default_context()`` with no CA file relies on the platform
+    trust store. On macOS virtualenvs built from python.org or Homebrew, that
+    store is frequently empty, so SMTP STARTTLS fails with
+    ``[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: unable to get
+    local issuer certificate``. ``certifi`` ships a maintained bundle, so we
+    load it explicitly.
+
+    Verification and hostname checking stay at ``create_default_context``'s
+    secure defaults (``CERT_REQUIRED`` + ``check_hostname=True``); the values
+    are re-asserted here so an accidental downgrade is caught in review/tests.
+    This is deliberately *not* configurable, so no environment variable can turn
+    verification off.
+    """
+    context = ssl.create_default_context(cafile=certifi.where())
+    context.verify_mode = ssl.CERT_REQUIRED
+    context.check_hostname = True
+    return context
+
+
 @dataclass
 class SmtpEmailSender:
-    """Deliver via the standard library. No third-party dependency, no cost."""
+    """Deliver via the standard library, with a verified TLS CA bundle.
+
+    The only third-party piece is ``certifi`` for its CA bundle; the transport
+    itself remains ``smtplib``. No cost, and no unverified TLS is ever used.
+    """
 
     config: ApprovalConfig
 
@@ -362,7 +392,7 @@ class SmtpEmailSender:
             )
 
         if cfg.smtp_security == "ssl":
-            context = ssl.create_default_context()
+            context = _verified_ssl_context()
             with smtplib.SMTP_SSL(
                 cfg.smtp_host, cfg.smtp_port, timeout=30, context=context
             ) as server:
@@ -373,7 +403,7 @@ class SmtpEmailSender:
             with smtplib.SMTP(cfg.smtp_host, cfg.smtp_port, timeout=30) as server:
                 server.ehlo()
                 if cfg.smtp_security == "starttls":
-                    server.starttls(context=ssl.create_default_context())
+                    server.starttls(context=_verified_ssl_context())
                     server.ehlo()
                 if cfg.smtp_username:
                     server.login(cfg.smtp_username, cfg.smtp_password)
