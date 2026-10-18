@@ -12,6 +12,7 @@ edit planner.
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 import uuid
@@ -169,8 +170,26 @@ class JobStore:
             return list(self._jobs.values())
 
 
-# Module-level store shared by the API layer. Tests construct their own.
-JOB_STORE = JobStore()
+# Process-wide store shared by the API layer. The instance is stashed on the
+# ``app.services`` package module instead of living only in this module's
+# namespace: re-importing this module (``importlib.reload`` by dev tooling or
+# tests) would otherwise execute ``JobStore()`` again and silently fork the
+# registry into two stores, so a job submitted through one could no longer be
+# found through the other. Tests construct their own stores.
+_PACKAGE_NAME = __name__.rpartition(".")[0]
+
+
+def get_job_store() -> JobStore:
+    """Return the single process-wide job store, creating it on first use."""
+    package = sys.modules[_PACKAGE_NAME]
+    store = getattr(package, "_job_store", None)
+    if store is None:
+        store = JobStore()
+        setattr(package, "_job_store", store)
+    return store
+
+
+JOB_STORE = get_job_store()
 
 
 def execute_pipeline(

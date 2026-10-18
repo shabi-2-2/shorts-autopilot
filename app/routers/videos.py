@@ -8,6 +8,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, status
 from pydantic import BaseModel, Field
 
 from app.config import resolve_paths
+from app.services import video_pipeline
 from app.services.paths import (
     MediaNotFoundError,
     PathSecurityError,
@@ -15,7 +16,7 @@ from app.services.paths import (
     resolve_incoming_video,
 )
 from app.services.renderer import RenderOptions
-from app.services.video_pipeline import JOB_STORE, JobRecord, run_job
+from app.services.video_pipeline import JobRecord
 
 router = APIRouter(prefix="/videos", tags=["videos"])
 
@@ -83,13 +84,17 @@ def create_preview(
     except MediaNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
 
+    # Resolve the shared store at request time so that submission and status
+    # lookup always operate on the same instance, even if this module or the
+    # pipeline module was re-imported since startup.
+    store = video_pipeline.get_job_store()
     options = RenderOptions(strategy=request.strategy)
-    job = JOB_STORE.create(request.path, source)
+    job = store.create(request.path, source)
     background_tasks.add_task(
-        run_job,
+        video_pipeline.run_job,
         job.id,
         paths=paths,
-        store=JOB_STORE,
+        store=store,
         render_options=options,
         burn_captions=request.burn_captions,
     )
@@ -100,7 +105,7 @@ def create_preview(
 @router.get("/jobs/{job_id}", response_model=JobStatusResponse)
 def get_job(job_id: str) -> JobStatusResponse:
     """Return the current status of a preview job."""
-    job: JobRecord | None = JOB_STORE.get(job_id)
+    job: JobRecord | None = video_pipeline.get_job_store().get(job_id)
     if job is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=f"Unknown job: {job_id}"

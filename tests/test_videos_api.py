@@ -28,8 +28,9 @@ def client(monkeypatch, tmp_path: Path) -> TestClient:
     monkeypatch.setenv(ENV_INCOMING_DIR, str(incoming))
     monkeypatch.setenv(ENV_DATA_DIR, str(tmp_path / "data"))
 
-    # Patch the background runner so nothing heavy executes.
-    import app.routers.videos as videos_module
+    # Patch the store accessor and the background runner so nothing heavy
+    # executes and each test gets an isolated registry.
+    import app.services.video_pipeline as pipeline_module
 
     fresh_store = JobStore()
 
@@ -37,8 +38,8 @@ def client(monkeypatch, tmp_path: Path) -> TestClient:
         # Simulate an immediate successful completion.
         return fresh_store.update(job_id, status=STATUS_SUCCEEDED, stage="done")
 
-    monkeypatch.setattr(videos_module, "JOB_STORE", fresh_store)
-    monkeypatch.setattr(videos_module, "run_job", fake_run_job)
+    monkeypatch.setattr(pipeline_module, "get_job_store", lambda: fresh_store)
+    monkeypatch.setattr(pipeline_module, "run_job", fake_run_job)
 
     return TestClient(app)
 

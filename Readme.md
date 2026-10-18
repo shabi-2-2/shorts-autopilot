@@ -37,11 +37,20 @@ source .venv/bin/activate
 ## Run
 
 ```bash
-uvicorn app.main:app --reload
+uvicorn app.main:app
 ```
 
 Then open <http://127.0.0.1:8000/health> and confirm it returns
 `{"status":"ok"}`.
+
+> **Do not add `--reload` while testing job status.** Job records are kept in
+> memory for now (a later phase may persist them, e.g. in SQLite). uvicorn's
+> auto-reload restarts the worker process whenever any watched `.py` file
+> changes, which discards every job record while the artifacts already written
+> under `data/jobs/` stay on disk. `GET /videos/jobs/{id}` then answers
+> `404 Unknown job` for jobs submitted before the restart, exactly as if the
+> job had never existed. `--reload` is fine for editing routes when you are
+> not mid-way through polling a job.
 
 ## Test
 
@@ -138,7 +147,8 @@ scripts/        Manual diagnostics (Gemini)
 tests/          Pytest test suite
 data/incoming/  Source videos (git-ignored, you provide them)
 data/           Job artifacts: extracted audio, transcripts, plans, clips
-data/output/    Reserved for finished outputs across phases
+data/output/    Reserved for finished outputs across phases (Phase 2 clips
+                are written to data/jobs/<job_id>/clip_NN.mp4, not here)
 data/processing/ Reserved for work-in-progress across phases
 requirements.txt  Pinned dependencies
 .env.example    Placeholder environment variable names
