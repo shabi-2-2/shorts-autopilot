@@ -5,7 +5,8 @@ This script is NOT part of the automated test suite. It is the only place in
 Phase 1 that makes a real network request, and it does so at most once.
 
 It prints the selected model and the response text. It never prints the API
-key, and it never falls back to a different model or retries quota failures.
+key, and it never falls back to a different model; temporary failures are
+retried only by the client's bounded transient-retry policy.
 
 Usage:
     .venv/bin/python scripts/test_gemini.py

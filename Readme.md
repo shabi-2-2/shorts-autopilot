@@ -71,8 +71,11 @@ The Gemini service lives in `app/services/`. It is free-tier only:
 - The configured `GEMINI_MODEL` must be on the verified free-tier allowlist in
   `app/services/gemini_models.py`. Paid-only models (Gemini 4 Argon, all Pro
   models, Omni, and image-generation models) are refused before any request.
-- There is no automatic fallback to another model and no retry of quota
-  failures. Quota errors stop and are reported to you.
+- There is no automatic fallback to another model. Temporary failures (HTTP
+  429/500/502/503/504) are retried a small, bounded number of times with
+  exponential backoff and jitter (see `GEMINI_MAX_ATTEMPTS` and the other
+  `GEMINI_RETRY_*` variables in `.env.example`); anything non-transient — bad
+  key, wrong model, malformed request — is reported immediately.
 - No paid features (grounding, context caching, paid tools) are used.
 - Only short text prompts belong here. Do not send personal or sensitive
   footage to Gemini in this phase.
@@ -238,7 +241,8 @@ bounded visual step exists:
    480px wide, ≤ 400 KB each, ≤ 30 per job).
 2. Those stills are sent, together with one clip-scoped prompt, to the same
    **free-tier** Gemini model (the allowlist in `app/services/gemini_models.py`
-   still applies — no paid model, no fallback, no retry).
+   still applies — no paid model, no fallback; only the client's bounded
+   transient retry may re-issue the same request).
 3. The reply is validated with the same rules as the plan; the framing is
    attributed to `vision` instead of `plan`/`default` so a guess is never passed
    off as evidence.

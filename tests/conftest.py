@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.services import approvals
+from app.services import approvals, gemini_client
 
 
 @pytest.fixture(autouse=True)
@@ -28,3 +28,16 @@ def _approvals_disabled_and_smtp_cleared(monkeypatch: pytest.MonkeyPatch) -> Non
         approvals.ENV_AUTOMATION_GMAIL,
     ):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _gemini_retry_is_single_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the suite deterministic and fast.
+
+    Gemini retries are bounded and enabled by default for real jobs. Tests that
+    do not opt in get a single attempt and a no-op sleep, so they neither wait on
+    real backoff nor depend on the default retry budget. Retry behaviour itself
+    is covered explicitly in ``tests/test_gemini_client.py``.
+    """
+    monkeypatch.setenv(gemini_client.ENV_MAX_ATTEMPTS, "1")
+    monkeypatch.setattr(gemini_client, "_sleep", lambda _seconds: None)

@@ -7,8 +7,12 @@ Design rules enforced here:
   and never returned to callers.
 * The configured model must be on the verified free-tier allowlist before any
   request is made. Paid-only models are rejected before hitting the network.
-* There is deliberately NO automatic fallback to another model and NO retry of
-  quota failures. A quota error is surfaced to the caller so a human decides.
+* Temporary failures (HTTP 429/500/502/503/504) are retried a small, bounded
+  number of times with exponential backoff and jitter, then surfaced. Nothing
+  is retried for credentials (401/403), a wrong model (404), malformed requests
+  (400), or any other non-transient error.
+* There is deliberately NO automatic fallback to another model. Every attempt
+  uses the single configured model, so a bad model name can never be masked.
 * No paid features (grounding, context caching, image/video generation) are used.
 * Short text prompts are the default. The single exception is the bounded
   framing analysis (:func:`generate_with_images`), which sends a few
@@ -20,7 +24,10 @@ Design rules enforced here:
 
 from __future__ import annotations
 
+import logging
 import os
+import random
+import time
 from dataclasses import dataclass
 from typing import Any, Sequence
 
@@ -30,12 +37,31 @@ from google.genai import types
 
 from app.services.gemini_models import is_free_tier_eligible
 
+logger = logging.getLogger(__name__)
+
 # Environment variable names (values are never printed).
 ENV_API_KEY = "GEMINI_API_KEY"
 ENV_MODEL = "GEMINI_MODEL"
+ENV_MAX_ATTEMPTS = "GEMINI_MAX_ATTEMPTS"
+ENV_RETRY_BASE_SECONDS = "GEMINI_RETRY_BASE_SECONDS"
+ENV_RETRY_MAX_SECONDS = "GEMINI_RETRY_MAX_SECONDS"
+ENV_RETRY_TOTAL_SECONDS = "GEMINI_RETRY_TOTAL_SECONDS"
 
-# Fallback model name if GEMINI_MODEL is unset. This must be a free-tier model.
-DEFAULT_MODEL = "gemini-2.0-flash"
+# Fallback model name if GEMINI_MODEL is unset. This must be a free-tier model
+# that is currently served by the API. (gemini-2.0-flash was shut down; see
+# app/services/gemini_models.py for the verified allowlist and its sources.)
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
+
+# Bounded retry for *temporary* failures only. HTTP 429 (rate limit / quota
+# window) and the 5xx gateway/server codes are transient; everything else is a
+# caller/configuration problem and is surfaced immediately (see
+# RETRYABLE_STATUSES). Delays grow exponentially from the base, are capped, and
+# carry full jitter so parallel jobs never retry in lockstep.
+RETRYABLE_STATUSES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+DEFAULT_MAX_ATTEMPTS = 4
+DEFAULT_RETRY_BASE_SECONDS = 1.0
+DEFAULT_RETRY_MAX_SECONDS = 8.0
+DEFAULT_RETRY_TOTAL_SECONDS = 60.0
 
 # Keep responses short and cheap.
 #
@@ -85,9 +111,10 @@ class GeminiAuthError(RuntimeError):
 
 
 class GeminiQuotaError(RuntimeError):
-    """Raised when the free-tier quota is exhausted (HTTP 429).
+    """Raised when the free-tier quota is exhausted or rate limited (HTTP 429).
 
-    Never retried automatically and never worked around by switching models.
+    Retried a small, bounded number of times with backoff, then surfaced. The
+    model is never switched to work around it.
     """
 
 
@@ -111,8 +138,9 @@ class GeminiServerError(GeminiRequestError):
     * :class:`GeminiAuthError` — credentials rejected;
     * :class:`GeminiQuotaError` — free-tier quota exhausted.
 
-    A 5xx is never retried automatically and never triggers a model switch;
-    callers decide whether to run again later.
+    A 5xx is retried a small, bounded number of times with backoff before this
+    is raised, and it never triggers a model switch; callers decide whether to
+    run again later.
     """
 
 
@@ -138,6 +166,57 @@ class GeminiSettings:
 
     def __repr__(self) -> str:  # pragma: no cover - trivial, keeps key hidden
         return f"GeminiSettings(model={self.model!r}, api_key=<redacted>)"
+
+
+@dataclass(frozen=True)
+class RetryPolicy:
+    """Bounds for the temporary-failure retry loop.
+
+    ``attempts`` counts the *total* number of tries (so ``1`` disables retries).
+    ``total_seconds`` caps the summed backoff so a job can never stall
+    indefinitely on a persistently unavailable model.
+    """
+
+    attempts: int = DEFAULT_MAX_ATTEMPTS
+    base_seconds: float = DEFAULT_RETRY_BASE_SECONDS
+    max_seconds: float = DEFAULT_RETRY_MAX_SECONDS
+    total_seconds: float = DEFAULT_RETRY_TOTAL_SECONDS
+
+
+def load_retry_policy() -> RetryPolicy:
+    """Read the retry policy from the environment, with safe clamping.
+
+    Invalid values fall back to the defaults rather than raising, so a typo in
+    ``.env`` can never break a job. Values are never logged verbatim when the
+    parse fails (the variables hold no secrets, but the policy stays quiet).
+    """
+    attempts = _env_number(ENV_MAX_ATTEMPTS, DEFAULT_MAX_ATTEMPTS, minimum=1, integral=True)
+    base = _env_number(ENV_RETRY_BASE_SECONDS, DEFAULT_RETRY_BASE_SECONDS, minimum=0.0)
+    ceiling = _env_number(ENV_RETRY_MAX_SECONDS, DEFAULT_RETRY_MAX_SECONDS, minimum=0.0)
+    total = _env_number(ENV_RETRY_TOTAL_SECONDS, DEFAULT_RETRY_TOTAL_SECONDS, minimum=0.0)
+    return RetryPolicy(
+        attempts=int(attempts),
+        base_seconds=base,
+        max_seconds=ceiling,
+        total_seconds=total,
+    )
+
+
+def _env_number(
+    name: str, default: float, *, minimum: float, integral: bool = False
+) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw) if integral else float(raw)
+    except ValueError:
+        logger.warning("Invalid %s; using default", name)
+        return default
+    if value < minimum:
+        logger.warning("%s below its minimum; using default", name)
+        return default
+    return float(value)
 
 
 def load_dotenv_if_present() -> None:
@@ -208,6 +287,7 @@ def generate_short_text(
     max_output_tokens: int = MAX_OUTPUT_TOKENS,
     response_mime_type: str | None = None,
     response_schema: dict[str, Any] | None = None,
+    retry_policy: RetryPolicy | None = None,
 ) -> str:
     """Send one short, text-only prompt and return the response text.
 
@@ -216,14 +296,17 @@ def generate_short_text(
     stops the model from wrapping the answer in prose or markdown fences.
 
     Only free-tier models are permitted. Errors are translated into explicit,
-    actionable exceptions; nothing is retried and no model fallback occurs.
+    actionable exceptions. Temporary failures (HTTP 429/500/502/503/504) are
+    retried within ``retry_policy`` (bounded attempts, exponential backoff with
+    jitter, and a total-time budget) and then surfaced; every attempt uses the
+    single configured model, so there is still no model fallback.
 
     Raises:
         GeminiConfigurationError / GeminiModelNotAllowedError: bad config.
-        GeminiAuthError: credentials rejected.
-        GeminiQuotaError: free-tier quota exhausted (NOT retried).
-        GeminiModelUnavailableError: model missing or unusable.
-        GeminiServerError: temporary 5xx (e.g. 503) — NOT retried.
+        GeminiAuthError: credentials rejected (never retried).
+        GeminiQuotaError: HTTP 429 persisted past the retry budget.
+        GeminiModelUnavailableError: model missing or unusable (never retried).
+        GeminiServerError: temporary 5xx (e.g. 503) persisted past the budget.
         GeminiResponseTruncatedError: the answer was cut off at the output cap.
         GeminiRequestError: any other API failure.
     """
@@ -239,6 +322,7 @@ def generate_short_text(
         max_output_tokens=max_output_tokens,
         response_mime_type=response_mime_type,
         response_schema=response_schema,
+        retry_policy=retry_policy,
     )
 
 
@@ -251,6 +335,7 @@ def generate_with_images(
     max_output_tokens: int = MAX_OUTPUT_TOKENS,
     response_mime_type: str | None = None,
     response_schema: dict[str, Any] | None = None,
+    retry_policy: RetryPolicy | None = None,
 ) -> str:
     """Send one prompt together with a small, bounded set of inline images.
 
@@ -260,8 +345,9 @@ def generate_with_images(
     the number and size of images are validated here and rejected outright when
     they exceed the caps, so a long source can never become an unbounded upload.
 
-    The free-tier allowlist, the no-retry rule and the no-model-fallback rule are
-    identical to :func:`generate_short_text`; both share the same request path.
+    The free-tier allowlist, the bounded-transient-retry rule and the
+    no-model-fallback rule are identical to :func:`generate_short_text`; both
+    share the same request path.
 
     Raises:
         ValueError: no images, too many images, or the payload exceeds its cap.
@@ -281,6 +367,7 @@ def generate_with_images(
         max_output_tokens=max_output_tokens,
         response_mime_type=response_mime_type,
         response_schema=response_schema,
+        retry_policy=retry_policy,
     )
 
 
@@ -328,8 +415,13 @@ def _generate(
     max_output_tokens: int,
     response_mime_type: str | None,
     response_schema: dict[str, Any] | None,
+    retry_policy: RetryPolicy | None = None,
 ) -> str:
-    """Shared request path for text-only and image prompts."""
+    """Shared request path for text-only and image prompts.
+
+    Temporary failures (HTTP 429/500/502/503/504) are retried within
+    ``retry_policy``; every attempt targets the same configured model.
+    """
     config_kwargs: dict[str, Any] = {
         "max_output_tokens": max_output_tokens,
         "temperature": TEMPERATURE,
@@ -340,41 +432,117 @@ def _generate(
         config_kwargs["response_schema"] = response_schema
     config = types.GenerateContentConfig(**config_kwargs)
 
-    try:
-        response = client.models.generate_content(
-            model=resolved.model,
-            contents=contents,
-            config=config,
-        )
-    except genai_errors.ClientError as exc:
-        raise _translate_client_error(exc, resolved.model) from None
-    except genai_errors.ServerError as exc:
-        # 5xx: unavailable/overloaded. Temporary, and explicitly distinguished
-        # from a wrong model name (404) or bad configuration (which is caught
-        # before any request). Nothing is retried and no model is switched.
-        raise GeminiServerError(
-            f"Gemini returned a temporary server error for model "
-            f"{resolved.model!r} (HTTP {_status_of(exc)}). The service was "
-            f"unavailable or overloaded; this is not a configuration or "
-            f"model-name problem. Nothing was retried and no other model was "
-            f"tried; run the job again later."
-        ) from None
-    except genai_errors.APIError as exc:
-        # Status codes outside the 4xx/5xx ranges (rare gateway/proxy cases).
-        # Translated here so no raw SDK error can leak into a job error string.
-        raise GeminiRequestError(
-            f"Gemini request failed (HTTP {_status_of(exc)}). See the Gemini "
-            f"API error reference for this status code. Nothing was retried."
-        ) from None
+    policy = retry_policy or load_retry_policy()
+    attempt = 0
+    slept = 0.0
 
-    # ``response.text`` happily returns truncated text, so a reply that hit the
-    # output cap must be rejected before anything tries to parse it.
-    _raise_if_truncated(response, resolved.model)
-    return _extract_text(response)
+    while True:
+        attempt += 1
+        try:
+            response = client.models.generate_content(
+                model=resolved.model,
+                contents=contents,
+                config=config,
+            )
+        except genai_errors.ServerError as exc:
+            # 5xx: unavailable/overloaded. Temporary, and explicitly
+            # distinguished from a wrong model name (404) or bad configuration
+            # (which is caught before any request).
+            delay = _retry_delay_if_transient(
+                exc, attempt=attempt, slept=slept, policy=policy
+            )
+            if delay is None:
+                raise GeminiServerError(
+                    _server_unavailable_message(resolved.model, exc, attempt)
+                ) from None
+            slept += _wait_before_retry(exc, resolved.model, delay, attempt, policy)
+            continue
+        except genai_errors.ClientError as exc:
+            delay = _retry_delay_if_transient(
+                exc, attempt=attempt, slept=slept, policy=policy
+            )
+            if delay is None:
+                raise _translate_client_error(exc, resolved.model, attempt) from None
+            slept += _wait_before_retry(exc, resolved.model, delay, attempt, policy)
+            continue
+        except genai_errors.APIError as exc:
+            # Status codes outside the 4xx/5xx ranges (rare gateway/proxy
+            # cases). Translated here so no raw SDK error can leak into a job
+            # error string; never retried because it is not known-transient.
+            raise GeminiRequestError(
+                f"Gemini request failed (HTTP {_status_of(exc)}). See the Gemini "
+                f"API error reference for this status code."
+            ) from None
+
+        # ``response.text`` happily returns truncated text, so a reply that hit
+        # the output cap must be rejected before anything tries to parse it.
+        _raise_if_truncated(response, resolved.model)
+        return _extract_text(response)
+
+
+def _retry_delay(attempt: int, policy: RetryPolicy) -> float:
+    """Exponential backoff with full jitter for the ``attempt`` that just failed."""
+    ceiling = min(policy.base_seconds * (2 ** (attempt - 1)), policy.max_seconds)
+    return random.uniform(0.0, ceiling)
+
+
+def _retry_delay_if_transient(
+    exc: BaseException, *, attempt: int, slept: float, policy: RetryPolicy
+) -> float | None:
+    """Return the delay before retrying, or ``None`` to stop and surface ``exc``.
+
+    Only the transient statuses in :data:`RETRYABLE_STATUSES` are eligible, and
+    the attempt count and total-time budget are both respected.
+    """
+    if _status_of(exc) not in RETRYABLE_STATUSES:
+        return None
+    if attempt >= policy.attempts:
+        return None
+    delay = _retry_delay(attempt, policy)
+    if slept + delay > policy.total_seconds:
+        return None
+    return delay
+
+
+def _wait_before_retry(
+    exc: BaseException,
+    model: str,
+    delay: float,
+    attempt: int,
+    policy: RetryPolicy,
+) -> float:
+    """Log the retry (no secrets), sleep, and return the delay actually slept."""
+    logger.warning(
+        "Gemini transient error (HTTP %s) for model %r; retrying in %.2fs "
+        "(attempt %d/%d)",
+        _status_of(exc),
+        model,
+        delay,
+        attempt + 1,
+        policy.attempts,
+    )
+    _sleep(delay)
+    return delay
+
+
+def _sleep(seconds: float) -> None:
+    """Indirection over :func:`time.sleep` so tests never wait for real."""
+    time.sleep(seconds)
+
+
+def _server_unavailable_message(
+    model: str, exc: BaseException, attempts: int
+) -> str:
+    return (
+        f"Gemini returned a temporary server error for model {model!r} "
+        f"(HTTP {_status_of(exc)}) after {attempts} attempt(s). The service was "
+        f"unavailable or overloaded; this is not a configuration or "
+        f"model-name problem. No other model was tried; run the job again later."
+    )
 
 
 def _translate_client_error(
-    exc: genai_errors.ClientError, model: str
+    exc: genai_errors.ClientError, model: str, attempts: int = 1
 ) -> RuntimeError:
     """Map a 4xx client error onto a specific, actionable exception.
 
@@ -390,9 +558,9 @@ def _translate_client_error(
         )
     if status == 429:
         return GeminiQuotaError(
-            "Gemini free-tier quota exhausted (HTTP 429). Not retrying and not "
-            "switching models. Check usage in Google AI Studio, then wait for "
-            "the quota window to reset."
+            f"Gemini free-tier quota or rate limit reached (HTTP 429) after "
+            f"{attempts} attempt(s). Not switching models. Check usage in Google "
+            f"AI Studio, then wait for the quota window to reset."
         )
     if status == 404:
         return GeminiModelUnavailableError(
@@ -437,7 +605,7 @@ def _raise_if_truncated(response: object, model: str) -> None:
         f"The response from model {model!r} was cut off at the output-token "
         "limit before it finished, so it is incomplete and cannot be trusted. "
         "Ask for a shorter response or raise max_output_tokens, then run again. "
-        "No automatic retry and no model fallback is performed."
+        "A truncated reply is never retried, and no model fallback is performed."
     )
 
 

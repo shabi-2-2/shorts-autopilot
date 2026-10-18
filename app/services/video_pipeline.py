@@ -1101,7 +1101,8 @@ def _resolve_framings(
     Framing is an enhancement, so this never fails the job: an unavailable
     model, a rejected request or an unreadable source simply leaves the
     previous decision in place. Requests and sampled frames are capped per job
-    and nothing is retried.
+    and this layer performs no retries of its own (the Gemini client applies
+    only its bounded transient retry, once per request).
     """
     framings: list[ClipFraming | None] = []
     requests_left = MAX_FRAMING_REQUESTS_PER_JOB

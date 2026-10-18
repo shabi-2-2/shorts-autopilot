@@ -9,6 +9,7 @@ from google.genai import errors as genai_errors
 from google.genai import types
 
 from app.services import edit_planner as ep
+from app.services import gemini_client as gc
 from app.services.edit_planner import (
     MAX_CLIPS,
     EditPlanParseError,
@@ -306,7 +307,7 @@ def test_plan_edits_propagates_quota_error() -> None:
         plan_edits([], SOURCE_DURATION, settings=_settings(), client=client)
 
 
-def test_plan_edits_propagates_503_without_retry_or_fallback() -> None:
+def test_plan_edits_retries_transient_503_within_budget(monkeypatch) -> None:
     def raise_503(_kw):
         return genai_errors.ServerError(
             503,
@@ -319,13 +320,14 @@ def test_plan_edits_propagates_503_without_retry_or_fallback() -> None:
             },
         )
 
+    monkeypatch.setenv(gc.ENV_MAX_ATTEMPTS, "3")
     client = _FakeClient(raise_503)
     with pytest.raises(GeminiServerError) as exc:
         plan_edits([], SOURCE_DURATION, settings=_settings(), client=client)
 
     assert "503" in str(exc.value)
-    # One attempt only, same model: no automatic retry and no model switch.
-    assert len(client.calls) == 1
+    # Bounded retries, then surfaced; always the same model, never a fallback.
+    assert len(client.calls) == 3
     assert all(c["model"] == "gemini-2.0-flash" for c in client.calls)
 
 

@@ -22,8 +22,14 @@ from app.services.gemini_models import FREE_TIER_MODELS, is_free_tier_eligible
 
 
 def test_known_free_models_are_allowed() -> None:
-    assert is_free_tier_eligible("gemini-2.0-flash")
-    assert is_free_tier_eligible("gemini-2.5-flash")
+    # Verified against the official models/pricing pages on 2026-10-18.
+    assert is_free_tier_eligible("gemini-3.6-flash")
+    assert is_free_tier_eligible("gemini-3.5-flash-lite")
+
+
+def test_shut_down_models_are_rejected() -> None:
+    # gemini-2.0-flash was shut down; it must not pass the allowlist gate.
+    assert not is_free_tier_eligible("gemini-2.0-flash")
 
 
 def test_paid_only_models_are_rejected() -> None:
@@ -58,7 +64,7 @@ def test_missing_api_key_raises_actionable_error() -> None:
 def test_placeholder_api_key_is_rejected() -> None:
     with mock.patch.dict(
         os.environ,
-        {"GEMINI_API_KEY": "your-gemini-api-key-here", "GEMINI_MODEL": "gemini-2.0-flash"},
+        {"GEMINI_API_KEY": "your-gemini-api-key-here", "GEMINI_MODEL": "gemini-3.6-flash"},
         clear=True,
     ):
         with pytest.raises(gc.GeminiConfigurationError) as exc:
@@ -157,12 +163,15 @@ def _client_error(status: int) -> genai_errors.ClientError:
     )
 
 
-def test_quota_error_is_not_retried_and_switches_no_model() -> None:
+def test_quota_error_is_retried_then_surfaced_without_switching_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(gc.ENV_MAX_ATTEMPTS, "3")
     client = _FakeClient(lambda _kw: _client_error(429))
     with pytest.raises(gc.GeminiQuotaError):
         gc.generate_short_text("hi", settings=_settings(), client=client)
-    # Exactly one attempt: no automatic retry.
-    assert len(client.models.calls) == 1
+    # 429 is transient: bounded retries, then the quota error is surfaced.
+    assert len(client.models.calls) == 3
     # No fallback model was ever requested.
     assert all(c["model"] == "gemini-2.0-flash" for c in client.models.calls)
 
@@ -213,7 +222,7 @@ def test_503_is_a_temporary_server_error_not_a_config_problem() -> None:
     assert "503" in message
     assert "temporary" in message
     assert "not a configuration or model-name problem" in message
-    # Exactly one request, same model: no retry and no fallback.
+    # Conftest forces a single attempt for non-retry tests; same model, no fallback.
     assert len(client.models.calls) == 1
     assert all(c["model"] == "gemini-2.0-flash" for c in client.models.calls)
 
@@ -270,15 +279,20 @@ def test_non_4xx_5xx_api_error_is_translated() -> None:
     assert len(client.models.calls) == 1
 
 
-def test_503_makes_exactly_one_http_request() -> None:
-    """Transport-level proof: a 503 is not retried by the transport or by us.
+def test_transport_sees_one_request_per_application_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The google-genai SDK itself never retries; each attempt is ours.
 
-    The google-genai client's default retry policy is "never" (one attempt),
-    so a 503 produces a single HTTP request and a single exception.
+    With a bounded retry budget of 3, the transport sees exactly 3 HTTP
+    requests, all for the same model, and the SDK's own retry policy stays
+    ``None`` so our layer is the only source of retries.
     """
     import httpx
     from google import genai
     from google.genai import types
+
+    monkeypatch.setenv(gc.ENV_MAX_ATTEMPTS, "3")
 
     hits: list[int] = []
 
@@ -307,7 +321,7 @@ def test_503_makes_exactly_one_http_request() -> None:
             "hi", settings=_settings(model="gemini-3.5-flash"), client=client
         )
 
-    assert len(hits) == 1  # no repeated API requests
+    assert len(hits) == 3  # one HTTP request per application attempt, no more
     assert "gemini-3.5-flash" in str(exc.value)  # same model, no fallback
     assert client._api_client._http_options.retry_options is None
 
@@ -454,11 +468,162 @@ def test_generate_with_images_keeps_the_free_tier_allowlist() -> None:
         assert client.models.calls == []
 
 
-def test_generate_with_images_does_not_retry_quota_errors() -> None:
-    client = _FakeClient(lambda _kw: _client_error(429))
-    with pytest.raises(gc.GeminiQuotaError):
-        gc.generate_with_images("p", [JPEG], settings=_settings(), client=client)
+def test_generate_with_images_retries_temporary_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(gc.ENV_MAX_ATTEMPTS, "3")
+    calls = {"n": 0}
+
+    def behaviour(_kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _server_error(503)
+        return _FakeResponse("ok")
+
+    client = _FakeClient(behaviour)
+    out = gc.generate_with_images("p", [JPEG], settings=_settings(), client=client)
+    assert out == "ok"
+    assert len(client.models.calls) == 2
+
+
+# --- Bounded retry policy ------------------------------------------------
+
+
+def test_503_retries_then_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(gc.ENV_MAX_ATTEMPTS, "4")
+    state = {"n": 0}
+
+    def behaviour(_kw):
+        state["n"] += 1
+        if state["n"] <= 2:  # two transient failures, then recovery
+            return _server_error(503)
+        return _FakeResponse("recovered")
+
+    client = _FakeClient(behaviour)
+    out = gc.generate_short_text("hi", settings=_settings(), client=client)
+
+    assert out == "recovered"
+    assert len(client.models.calls) == 3
+    # Still the same model on every attempt: no fallback.
+    assert all(c["model"] == "gemini-2.0-flash" for c in client.models.calls)
+
+
+def test_503_exhausts_bounded_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(gc.ENV_MAX_ATTEMPTS, "3")
+    client = _FakeClient(lambda _kw: _server_error(503))
+
+    with pytest.raises(gc.GeminiServerError) as exc:
+        gc.generate_short_text("hi", settings=_settings(), client=client)
+
+    assert "503" in str(exc.value)
+    assert "3 attempt(s)" in str(exc.value)
+    assert len(client.models.calls) == 3
+    assert all(c["model"] == "gemini-2.0-flash" for c in client.models.calls)
+
+
+def test_single_attempt_when_retries_are_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One attempt when retries are disabled (attempts == 1)."""
+    monkeypatch.setenv(gc.ENV_MAX_ATTEMPTS, "1")
+    client = _FakeClient(lambda _kw: _server_error(503))
+    with pytest.raises(gc.GeminiServerError):
+        gc.generate_short_text("hi", settings=_settings(), client=client)
     assert len(client.models.calls) == 1
+
+
+def test_retry_backoff_is_exponential_with_jitter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(gc.ENV_MAX_ATTEMPTS, "4")
+    monkeypatch.setenv(gc.ENV_RETRY_BASE_SECONDS, "1.0")
+    monkeypatch.setenv(gc.ENV_RETRY_MAX_SECONDS, "8.0")
+    monkeypatch.setenv(gc.ENV_RETRY_TOTAL_SECONDS, "60.0")
+    delays: list[float] = []
+    monkeypatch.setattr(gc, "_sleep", lambda seconds: delays.append(seconds))
+    # Full jitter: uniform(0, ceiling) -> ceiling, so the schedule is visible.
+    monkeypatch.setattr(gc.random, "uniform", lambda _lo, hi: hi)
+
+    client = _FakeClient(lambda _kw: _server_error(503))
+    with pytest.raises(gc.GeminiServerError):
+        gc.generate_short_text("hi", settings=_settings(), client=client)
+
+    assert delays == [1.0, 2.0, 4.0]  # base * 2**(n-1), capped and jittered
+    assert len(client.models.calls) == 4
+
+
+def test_retry_respects_the_total_time_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(gc.ENV_MAX_ATTEMPTS, "10")
+    monkeypatch.setenv(gc.ENV_RETRY_BASE_SECONDS, "5.0")
+    monkeypatch.setenv(gc.ENV_RETRY_MAX_SECONDS, "100.0")
+    monkeypatch.setenv(gc.ENV_RETRY_TOTAL_SECONDS, "6.0")
+    delays: list[float] = []
+    monkeypatch.setattr(gc, "_sleep", lambda seconds: delays.append(seconds))
+    monkeypatch.setattr(gc.random, "uniform", lambda _lo, hi: hi)
+
+    client = _FakeClient(lambda _kw: _server_error(503))
+    with pytest.raises(gc.GeminiServerError):
+        gc.generate_short_text("hi", settings=_settings(), client=client)
+
+    # 5s slept, the next 10s delay would breach the 6s budget: stop at 2 tries.
+    assert delays == [5.0]
+    assert len(client.models.calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (400, gc.GeminiRequestError),
+        (401, gc.GeminiAuthError),
+        (403, gc.GeminiAuthError),
+        (404, gc.GeminiModelUnavailableError),
+    ],
+)
+def test_non_retryable_statuses_make_a_single_attempt(
+    monkeypatch: pytest.MonkeyPatch, status: int, expected: type[Exception]
+) -> None:
+    monkeypatch.setenv(gc.ENV_MAX_ATTEMPTS, "5")
+    client = _FakeClient(lambda _kw, s=status: _client_error(s))
+
+    with pytest.raises(expected):
+        gc.generate_short_text("hi", settings=_settings(), client=client)
+
+    assert len(client.models.calls) == 1  # never retried
+
+
+def test_non_4xx_5xx_api_error_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(gc.ENV_MAX_ATTEMPTS, "5")
+    client = _FakeClient(lambda _kw: genai_errors.APIError(302, {"error": {"code": 302}}))
+    with pytest.raises(gc.GeminiRequestError):
+        gc.generate_short_text("hi", settings=_settings(), client=client)
+    assert len(client.models.calls) == 1
+
+
+def test_retry_policy_defaults_when_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (
+        gc.ENV_MAX_ATTEMPTS,
+        gc.ENV_RETRY_BASE_SECONDS,
+        gc.ENV_RETRY_MAX_SECONDS,
+        gc.ENV_RETRY_TOTAL_SECONDS,
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    policy = gc.load_retry_policy()
+
+    assert policy == gc.RetryPolicy()
+
+
+def test_retry_policy_clamps_invalid_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(gc.ENV_MAX_ATTEMPTS, "0")  # below minimum
+    monkeypatch.setenv(gc.ENV_RETRY_BASE_SECONDS, "not-a-number")
+    monkeypatch.setenv(gc.ENV_RETRY_MAX_SECONDS, "-3")
+    monkeypatch.setenv(gc.ENV_RETRY_TOTAL_SECONDS, "")
+
+    policy = gc.load_retry_policy()
+
+    assert policy == gc.RetryPolicy()
 
 
 # --- Secret hygiene ------------------------------------------------------

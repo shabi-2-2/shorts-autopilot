@@ -238,13 +238,15 @@ def test_sampler_failure_falls_back(monkeypatch: pytest.MonkeyPatch, caplog) -> 
 
 
 def test_quota_error_falls_back_without_retrying(caplog) -> None:
+    # The fake raises the *already-translated* error, so the client's transient
+    # retry loop never engages; the framing layer just falls back.
     client = _FakeClient(lambda _kw: GeminiQuotaError("quota exhausted"))
 
     with caplog.at_level(logging.WARNING):
         result = _plan(enabled=True, sampler=_Sampler(), client=client)
 
     assert result is None
-    # Exactly one attempt: a quota error is never retried here either.
+    # Exactly one attempt here: a pre-translated quota error is not re-driven.
     assert len(client.models.calls) == 1
     assert "keeping the planned framing" in caplog.text
 
