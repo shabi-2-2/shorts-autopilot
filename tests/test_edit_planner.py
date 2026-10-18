@@ -389,3 +389,137 @@ def test_plan_edits_propagates_truncation_error() -> None:
     # Non-negotiable: a truncation is surfaced, never retried, never fallback.
     assert len(client.calls) == 1
     assert all(c["model"] == "gemini-2.0-flash" for c in client.calls)
+
+
+# --- Phase 3.2: per-clip framing -----------------------------------------
+
+
+def _framing(**overrides) -> dict:
+    base = {"strategy": "fill_crop"}
+    base.update(overrides)
+    return base
+
+
+def test_plan_without_framing_stays_backward_compatible() -> None:
+    """An older or mocked reply keeps working: no framing means "no decision"."""
+    plan = parse_edit_plan(_raw([_clip()]), source_duration=SOURCE_DURATION)
+    assert plan.clips[0].framing is None
+
+
+def test_fill_crop_framing_is_parsed() -> None:
+    raw = _raw([_clip(framing=_framing(strategy="fill_crop", reason="portrait source"))])
+    plan = parse_edit_plan(raw, source_duration=SOURCE_DURATION)
+    framing = plan.clips[0].framing
+    assert framing is not None
+    assert framing.strategy == "fill_crop"
+    assert framing.source == "plan"
+    assert framing.reason == "portrait source"
+    assert framing.focal_x == 0.5 and framing.focal_y == 0.5
+
+
+def test_fit_pad_framing_is_parsed() -> None:
+    raw = _raw([_clip(framing=_framing(strategy="fit_pad"))])
+    plan = parse_edit_plan(raw, source_duration=SOURCE_DURATION)
+    assert plan.clips[0].framing.strategy == "fit_pad"  # type: ignore[union-attr]
+
+
+def test_subject_crop_framing_keeps_the_normalized_focal_point() -> None:
+    raw = _raw(
+        [
+            _clip(
+                framing=_framing(
+                    strategy="subject_crop", focal_x=0.2, focal_y=0.8
+                )
+            )
+        ]
+    )
+    plan = parse_edit_plan(raw, source_duration=SOURCE_DURATION)
+    framing = plan.clips[0].framing
+    assert framing is not None
+    assert (framing.focal_x, framing.focal_y) == (0.2, 0.8)
+
+
+@pytest.mark.parametrize(
+    "framing",
+    [
+        {"strategy": "zoom_in"},
+        {"strategy": "subject_crop"},
+        {"strategy": "subject_crop", "focal_x": 2.0, "focal_y": 0.5},
+        {"strategy": "fill_crop", "focal_x": -0.1, "focal_y": 0.5},
+        {"not_a_strategy": True},
+    ],
+)
+def test_invalid_framing_is_rejected_with_the_clip_index(framing: dict) -> None:
+    raw = _raw([_clip(), _clip(start=40.0, end=60.0, framing=framing)])
+    with pytest.raises(EditPlanValidationError) as exc:
+        parse_edit_plan(raw, source_duration=SOURCE_DURATION)
+    assert "Clip 1" in str(exc.value)
+
+
+def test_source_dimensions_are_recorded_on_the_plan() -> None:
+    plan = parse_edit_plan(
+        _raw([_clip()]),
+        source_duration=SOURCE_DURATION,
+        source_width=1920,
+        source_height=1080,
+    )
+    assert (plan.source_width, plan.source_height) == (1920, 1080)
+    assert plan.source_aspect_ratio == pytest.approx(1.7778, abs=1e-4)
+
+
+def test_source_aspect_ratio_is_none_when_unknown() -> None:
+    plan = parse_edit_plan(_raw([_clip()]), source_duration=SOURCE_DURATION)
+    assert plan.source_aspect_ratio is None
+
+
+def test_plan_edits_carries_the_source_size_into_the_plan() -> None:
+    client = _FakeClient(lambda _kw: _FakeResponse(_raw([_clip()])))
+    plan = plan_edits(
+        [], SOURCE_DURATION, source_size=(1920, 1080), settings=_settings(), client=client
+    )
+    assert (plan.source_width, plan.source_height) == (1920, 1080)
+
+
+def test_prompt_states_the_source_and_target_frames() -> None:
+    prompt = build_edit_plan_prompt([], SOURCE_DURATION, source_size=(1920, 1080))
+    assert "1920x1080" in prompt
+    assert "1080x1920" in prompt
+    assert "fit_pad" in prompt and "subject_crop" in prompt
+
+
+def test_prompt_admits_it_cannot_see_frames() -> None:
+    prompt = build_edit_plan_prompt([], SOURCE_DURATION, source_size=(1920, 1080))
+    assert "NOT been shown any frames" in prompt
+    assert "Do NOT use subject_crop" in prompt
+
+
+def test_prompt_says_unknown_when_dimensions_are_missing() -> None:
+    prompt = build_edit_plan_prompt([], SOURCE_DURATION)
+    assert "SOURCE FRAME: unknown" in prompt
+
+
+def test_plan_schema_allows_an_optional_framing_object() -> None:
+    clip_schema = ep.EDIT_PLAN_RESPONSE_SCHEMA["properties"]["clips"]["items"]
+    framing_schema = clip_schema["properties"]["framing"]
+    assert framing_schema["properties"]["strategy"]["enum"] == [
+        "fill_crop",
+        "fit_pad",
+        "subject_crop",
+    ]
+    assert "framing" not in clip_schema["required"]
+
+
+def test_plan_to_dict_exposes_the_framing_and_source_aspect() -> None:
+    from app.services.video_pipeline import _plan_to_dict
+
+    plan = parse_edit_plan(
+        _raw([_clip(framing=_framing(strategy="subject_crop", focal_x=0.3, focal_y=0.4))]),
+        source_duration=SOURCE_DURATION,
+        source_width=1080,
+        source_height=1920,
+    )
+    data = _plan_to_dict(plan)
+    assert data["source_width"] == 1080
+    assert data["source_aspect_ratio"] == pytest.approx(0.5625)
+    assert data["clips"][0]["framing"]["strategy"] == "subject_crop"
+    assert data["clips"][0]["framing"]["focal_x"] == 0.3

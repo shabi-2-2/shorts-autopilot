@@ -31,7 +31,15 @@ class PreviewRequest(BaseModel):
             "paths and '..' traversal are rejected."
         ),
     )
-    strategy: Literal["crop", "pad"] = "crop"
+    strategy: Literal["crop", "pad"] = Field(
+        default="crop",
+        description=(
+            "Fallback framing for clips the planner did not frame itself. "
+            "Phase 3.2 lets Gemini choose a per-clip framing (fill_crop, "
+            "fit_pad or subject_crop); this request-level strategy is only used "
+            "for clips that carry no framing decision."
+        ),
+    )
     burn_captions: bool = Field(
         default=True,
         description=(

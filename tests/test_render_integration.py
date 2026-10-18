@@ -16,6 +16,13 @@ import subprocess
 
 import pytest
 
+from app.services.framing import (
+    SOURCE_VISION,
+    STRATEGY_FILL_CROP,
+    STRATEGY_FIT_PAD,
+    STRATEGY_SUBJECT_CROP,
+    ClipFraming,
+)
 from app.services.media import ffmpeg_has_filter, probe_media
 from app.services.renderer import (
     CAPTION_MAX_LINES,
@@ -515,7 +522,7 @@ def test_pipeline_burns_captions_by_default(tmp_path, monkeypatch) -> None:
     def fake_transcribe(audio, config=None):
         return TranscriptionResult(language="en", segments=segments, model="fake")
 
-    def fake_plan(segments, duration, settings=None, client=None):
+    def fake_plan(segments, duration, settings=None, client=None, source_size=None):
         return EditPlan(
             clips=(
                 ClipPlan(
@@ -536,7 +543,13 @@ def test_pipeline_burns_captions_by_default(tmp_path, monkeypatch) -> None:
         "integration-default",
         source,
         paths=paths,
-        hooks=PipelineHooks(transcribe=fake_transcribe, plan=fake_plan),
+        hooks=PipelineHooks(
+            transcribe=fake_transcribe,
+            plan=fake_plan,
+            # Keep the suite independent of the developer's .env: the visual
+            # framing step must never reach the network from a test.
+            plan_framing=lambda *args, **kwargs: None,
+        ),
     )
 
     clip = result.clips[0]
@@ -560,3 +573,408 @@ def test_pipeline_burns_captions_by_default(tmp_path, monkeypatch) -> None:
     last_end = _srt_seconds(blocks[-1].splitlines()[1].split(" --> ")[1])
     quiet = min(5.9, last_end + 0.5)
     assert _ink_box(ffmpeg, clip.output_path, quiet) is None
+
+
+# --- Phase 3.2: adaptive cropping (real pixels) ---------------------------
+
+
+def _make_band_source(path, ffmpeg: str, *, layout: str, seconds: int = 4) -> None:
+    """A synthetic source with large, uniform coloured bands.
+
+    The bands make the crop visible: sampling a pixel tells us *which part of the
+    source* the framing decided to keep, which a plain test pattern cannot.
+    """
+    if layout == "landscape":
+        inputs = [
+            ("color=c=red:s=640x1080:r=30", "0"),
+            ("color=c=green:s=640x1080:r=30", "1"),
+            ("color=c=blue:s=640x1080:r=30", "2"),
+        ]
+        graph = "[0][1][2]hstack=inputs=3"
+    elif layout == "portrait":
+        inputs = [
+            ("color=c=red:s=1080x200:r=30", "0"),
+            ("color=c=green:s=1080x1720:r=30", "1"),
+        ]
+        graph = "[0][1]vstack=inputs=2"
+    elif layout == "square":
+        inputs = [
+            ("color=c=red:s=200x1080:r=30", "0"),
+            ("color=c=green:s=880x1080:r=30", "1"),
+        ]
+        graph = "[0][1]hstack=inputs=2"
+    else:  # pragma: no cover - guard against typos in tests
+        raise AssertionError(f"unknown layout {layout!r}")
+
+    args = [ffmpeg, "-hide_banner", "-loglevel", "error"]
+    for color, _ in inputs:
+        args += ["-f", "lavfi", "-i", f"{color}:d={seconds}"]
+    args += [
+        "-filter_complex", graph,
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-y", str(path),
+    ]
+    proc = subprocess.run(args, capture_output=True, text=True, timeout=120, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+
+def _rgb_at(ffmpeg: str, clip, at: float, x: int, y: int) -> tuple[int, int, int]:
+    """Average RGB of a small even-aligned patch of one frame of ``clip``."""
+    proc = subprocess.run(
+        [
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-ss", f"{at}",
+            "-i", str(clip), "-frames:v", "1",
+            "-vf", f"crop=8:8:{x}:{y},scale=1:1,format=rgb24",
+            "-f", "rawvideo", "-",
+        ],
+        capture_output=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert len(proc.stdout) >= 3, "no pixel data decoded"
+    return proc.stdout[0], proc.stdout[1], proc.stdout[2]
+
+
+def _is_red(rgb: tuple[int, int, int]) -> bool:
+    r, g, b = rgb
+    return r > 100 and g < 90 and b < 90
+
+
+def _is_green(rgb: tuple[int, int, int]) -> bool:
+    r, g, b = rgb
+    return g > 70 and r < 90 and b < 90
+
+
+def _is_blue(rgb: tuple[int, int, int]) -> bool:
+    r, g, b = rgb
+    return b > 100 and r < 90 and g < 90
+
+
+def _is_black(rgb: tuple[int, int, int]) -> bool:
+    return max(rgb) < 40
+
+
+@pytest.mark.parametrize("layout", ["landscape", "portrait", "square"])
+@requires_ffmpeg
+def test_fill_crop_produces_1080x1920(tmp_path, layout: str) -> None:
+    ffmpeg = "ffmpeg"
+    source = tmp_path / f"{layout}.mp4"
+    _make_band_source(source, ffmpeg, layout=layout)
+    info = probe_media(source)
+
+    framing = ClipFraming(strategy=STRATEGY_FILL_CROP)
+    result = render_clip(
+        source,
+        0.0,
+        3.0,
+        tmp_path / f"fill_{layout}.mp4",
+        options=RenderOptions(framing=framing),
+        source_info=info,
+    )
+
+    rendered = probe_media(result.output_path)
+    assert (rendered.width, rendered.height) == (1080, 1920)
+    assert result.crop_geometry is not None
+    assert result.crop_geometry.strategy == STRATEGY_FILL_CROP
+
+
+@requires_ffmpeg
+def test_fill_crop_keeps_the_centre_of_a_landscape_source(tmp_path) -> None:
+    """The 9:16 window of a 3-band 1920x1080 source is entirely the middle band."""
+    ffmpeg = "ffmpeg"
+    source = tmp_path / "landscape.mp4"
+    _make_band_source(source, ffmpeg, layout="landscape")
+    info = probe_media(source)
+
+    result = render_clip(
+        source,
+        0.0,
+        3.0,
+        tmp_path / "fill.mp4",
+        options=RenderOptions(framing=ClipFraming(strategy=STRATEGY_FILL_CROP)),
+        source_info=info,
+    )
+
+    assert result.crop_geometry is not None
+    assert result.crop_geometry.to_dict()["crop"] == [608, 1080, 656, 0]
+    # x=656..1264 lies inside the green band (640..1280).
+    centre = _rgb_at(ffmpeg, result.output_path, 1.0, 540, 960)
+    assert _is_green(centre), f"expected the green middle band, got {centre}"
+    # Negative control: the other bands were cropped away.
+    assert not _is_red(centre) and not _is_blue(centre)
+
+
+@requires_ffmpeg
+def test_subject_crop_follows_the_focal_point_in_the_pixels(tmp_path) -> None:
+    """The two off-centre crops must come from opposite edges of the source."""
+    ffmpeg = "ffmpeg"
+    source = tmp_path / "landscape.mp4"
+    _make_band_source(source, ffmpeg, layout="landscape")
+    info = probe_media(source)
+
+    left = render_clip(
+        source,
+        0.0,
+        3.0,
+        tmp_path / "left.mp4",
+        options=RenderOptions(
+            strategy="pad",  # must be ignored: the framing is the geometry
+            framing=ClipFraming(
+                strategy=STRATEGY_SUBJECT_CROP, focal_x=0.17, focal_y=0.5
+            ),
+        ),
+        source_info=info,
+    )
+    right = render_clip(
+        source,
+        0.0,
+        3.0,
+        tmp_path / "right.mp4",
+        options=RenderOptions(
+            framing=ClipFraming(
+                strategy=STRATEGY_SUBJECT_CROP, focal_x=0.83, focal_y=0.5
+            )
+        ),
+        source_info=info,
+    )
+
+    assert left.crop_geometry is not None and right.crop_geometry is not None
+    assert left.crop_geometry.to_dict()["crop"] == [608, 1080, 22, 0]
+    assert right.crop_geometry.to_dict()["crop"] == [608, 1080, 1290, 0]
+
+    left_rgb = _rgb_at(ffmpeg, left.output_path, 1.0, 540, 960)
+    right_rgb = _rgb_at(ffmpeg, right.output_path, 1.0, 540, 960)
+
+    # x=22..630 is the red band (0..640); x=1290..1898 is the blue band (1280..1920).
+    assert _is_red(left_rgb), f"expected the red left band, got {left_rgb}"
+    assert _is_blue(right_rgb), f"expected the blue right band, got {right_rgb}"
+    # The request-level "pad" strategy was not applied on top of the crop.
+    assert not _is_black(left_rgb) and not _is_black(right_rgb)
+
+
+@requires_ffmpeg
+def test_fit_pad_preserves_the_whole_source_and_pads_with_black(tmp_path) -> None:
+    ffmpeg = "ffmpeg"
+    source = tmp_path / "landscape.mp4"
+    _make_band_source(source, ffmpeg, layout="landscape")
+    info = probe_media(source)
+
+    result = render_clip(
+        source,
+        0.0,
+        3.0,
+        tmp_path / "pad.mp4",
+        options=RenderOptions(framing=ClipFraming(strategy=STRATEGY_FIT_PAD)),
+        source_info=info,
+    )
+
+    assert result.crop_geometry is not None
+    assert result.crop_geometry.to_dict() == {
+        "strategy": STRATEGY_FIT_PAD,
+        "source": [1920, 1080],
+        "target": [1080, 1920],
+        "crop": None,
+        "fit": [1080, 608, 0, 656],
+    }
+
+    rendered = probe_media(result.output_path)
+    assert (rendered.width, rendered.height) == (1080, 1920)
+
+    # Padding: black above and below the fitted content.
+    assert _is_black(_rgb_at(ffmpeg, result.output_path, 1.0, 540, 40))
+    assert _is_black(_rgb_at(ffmpeg, result.output_path, 1.0, 540, 1880))
+
+    # The *entire* source is preserved: all three bands survive, in order.
+    middle = 656 + 304
+    assert _is_red(_rgb_at(ffmpeg, result.output_path, 1.0, 180 - 8, middle))
+    assert _is_green(_rgb_at(ffmpeg, result.output_path, 1.0, 540, middle))
+    assert _is_blue(_rgb_at(ffmpeg, result.output_path, 1.0, 900, middle))
+
+
+@requires_ffmpeg
+def test_fill_crop_on_a_portrait_source_keeps_the_top_of_the_frame(tmp_path) -> None:
+    ffmpeg = "ffmpeg"
+    source = tmp_path / "portrait.mp4"
+    _make_band_source(source, ffmpeg, layout="portrait")
+    info = probe_media(source)
+
+    result = render_clip(
+        source,
+        0.0,
+        3.0,
+        tmp_path / "portrait_fill.mp4",
+        options=RenderOptions(framing=ClipFraming(strategy=STRATEGY_FILL_CROP)),
+        source_info=info,
+    )
+
+    assert result.crop_geometry is not None
+    assert result.crop_geometry.to_dict()["crop"] == [1080, 1920, 0, 0]
+    # The red band sits at the very top of the portrait source; it must survive.
+    assert _is_red(_rgb_at(ffmpeg, result.output_path, 1.0, 540, 60))
+    assert _is_green(_rgb_at(ffmpeg, result.output_path, 1.0, 540, 1200))
+
+
+@requires_ffmpeg
+def test_fill_crop_on_a_square_source_drops_the_outer_edges(tmp_path) -> None:
+    ffmpeg = "ffmpeg"
+    source = tmp_path / "square.mp4"
+    _make_band_source(source, ffmpeg, layout="square")
+    info = probe_media(source)
+
+    result = render_clip(
+        source,
+        0.0,
+        3.0,
+        tmp_path / "square_fill.mp4",
+        options=RenderOptions(framing=ClipFraming(strategy=STRATEGY_FILL_CROP)),
+        source_info=info,
+    )
+
+    assert result.crop_geometry is not None
+    # 608 wide, centred: x=236..844, entirely right of the red band (0..200).
+    assert result.crop_geometry.to_dict()["crop"] == [608, 1080, 236, 0]
+    assert _is_green(_rgb_at(ffmpeg, result.output_path, 1.0, 8, 960))
+    assert _is_green(_rgb_at(ffmpeg, result.output_path, 1.0, 540, 960))
+
+
+@pytest.mark.parametrize(
+    "strategy", [STRATEGY_FILL_CROP, STRATEGY_FIT_PAD, STRATEGY_SUBJECT_CROP]
+)
+@requires_ffmpeg
+@requires_caption_support
+def test_captions_remain_burned_in_after_each_crop_strategy(
+    tmp_path, strategy: str
+) -> None:
+    """Captions must still be burned into the pixels, whatever the framing is.
+
+    The source is solid black, so the only ink a frame can carry is the caption
+    itself; that makes both "caption present" and "caption absent" checkable.
+    """
+    ffmpeg = _caption_capable_ffmpeg()
+    assert ffmpeg is not None
+
+    source = tmp_path / "solid.mp4"
+    _make_solid_source(source, ffmpeg, seconds=5)
+    info = probe_media(source)
+
+    framing = (
+        ClipFraming(strategy=STRATEGY_SUBJECT_CROP, focal_x=0.3, focal_y=0.5)
+        if strategy == STRATEGY_SUBJECT_CROP
+        else ClipFraming(strategy=strategy)
+    )
+    result = render_clip(
+        source,
+        0.0,
+        5.0,
+        tmp_path / f"captioned_{strategy}.mp4",
+        options=RenderOptions(burn_captions=True, framing=framing),
+        caption_cues=[CaptionCue(start=0.5, end=4.0, text="CAPTION AFTER CROP")],
+        source_info=info,
+        ffmpeg_path=ffmpeg,
+    )
+
+    assert result.captions_burned is True
+    rendered = probe_media(result.output_path)
+    assert (rendered.width, rendered.height) == (1080, 1920)
+    assert result.crop_geometry is not None and result.crop_geometry.strategy == strategy
+
+    box = _ink_box(ffmpeg, result.output_path, 1.5)
+    assert box is not None, f"no caption ink found for {strategy}"
+    assert _bottom_gap(box) >= 300
+    width, height, x, _ = box
+    assert x >= 60 and (1080 - (x + width)) >= 60
+
+    # Nothing burns in before the cue starts: the source is black.
+    assert _ink_box(ffmpeg, result.output_path, 0.2) is None
+
+
+@requires_ffmpeg
+def test_real_frame_sampling_returns_bounded_jpegs(tmp_path) -> None:
+    """The visual step gets real stills, capped in number and size."""
+    from app.services.frame_sampler import (
+        MAX_FRAMES_PER_CLIP,
+        MAX_FRAME_BYTES,
+        sample_clip_frames,
+    )
+
+    ffmpeg = "ffmpeg"
+    source = tmp_path / "landscape.mp4"
+    _make_band_source(source, ffmpeg, layout="landscape")
+
+    frames = sample_clip_frames(source, 0.0, 3.0)
+
+    assert len(frames) == MAX_FRAMES_PER_CLIP
+    for frame in frames:
+        assert frame.jpeg.startswith(b"\xff\xd8")
+        assert 0 < len(frame.jpeg) <= MAX_FRAME_BYTES
+        assert 0.0 < frame.timestamp < 3.0
+
+
+@requires_ffmpeg
+def test_sampled_frames_drive_the_crop_that_reaches_the_pixels(tmp_path) -> None:
+    """End-to-end (network faked): stills -> planner -> pixels.
+
+    The frames are extracted from the *real* source with the real ffmpeg and are
+    handed to the planner as inline images; the framing that comes back must be
+    what the renderer actually applies. Only the Gemini transport is faked, so
+    this proves the visual evidence path works without spending API quota.
+    """
+    from app.services.framing_planner import plan_clip_framing
+    from app.services.gemini_client import GeminiSettings
+
+    ffmpeg = "ffmpeg"
+    source = tmp_path / "landscape.mp4"
+    _make_band_source(source, ffmpeg, layout="landscape")
+    info = probe_media(source)
+
+    class _Models:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def generate_content(self, **kwargs):
+            self.calls.append(kwargs)
+
+            class _Response:
+                text = (
+                    '{"strategy": "subject_crop", "focal_x": 0.17,'
+                    ' "focal_y": 0.5, "reason": "subject on the left"}'
+                )
+                candidates = []
+
+            return _Response()
+
+    client = type("_Client", (), {"models": _Models()})()
+
+    framing = plan_clip_framing(
+        source,
+        0.0,
+        3.0,
+        source_size=(info.width, info.height),
+        target_size=(1080, 1920),
+        settings=GeminiSettings(api_key="test-key-not-real", model="gemini-3.5-flash"),
+        client=client,
+        enabled=True,
+    )
+
+    assert framing is not None
+    assert framing.strategy == STRATEGY_SUBJECT_CROP
+    assert framing.source == SOURCE_VISION
+
+    # The stills really were attached to the request.
+    contents = client.models.calls[0]["contents"]
+    image_parts = [part for part in contents[1:] if part.inline_data is not None]
+    assert len(image_parts) >= 1
+    assert all(part.inline_data.data.startswith(b"\xff\xd8") for part in image_parts)
+
+    result = render_clip(
+        source,
+        0.0,
+        3.0,
+        tmp_path / "vision_crop.mp4",
+        options=RenderOptions(framing=framing),
+        source_info=info,
+    )
+
+    assert result.crop_geometry is not None
+    assert result.crop_geometry.to_dict()["crop"] == [608, 1080, 22, 0]
+    assert _is_red(_rgb_at(ffmpeg, result.output_path, 1.0, 540, 960))

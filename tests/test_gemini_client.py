@@ -381,6 +381,86 @@ def test_truncated_error_is_a_request_error() -> None:
     assert issubclass(gc.GeminiResponseTruncatedError, gc.GeminiRequestError)
 
 
+# --- generate_with_images (bounded vision requests) ----------------------
+
+
+JPEG = b"\xff\xd8" + b"\x00" * 16 + b"\xff\xd9"
+
+
+def test_generate_with_images_sends_prompt_and_inline_stills() -> None:
+    client = _FakeClient(lambda _kw: _FakeResponse('{"strategy": "fill_crop"}'))
+    out = gc.generate_with_images(
+        "choose a framing",
+        [gc.InlineImage(data=JPEG), gc.InlineImage(data=JPEG)],
+        settings=_settings(),
+        client=client,
+        response_mime_type="application/json",
+    )
+
+    assert out == '{"strategy": "fill_crop"}'
+    assert len(client.models.calls) == 1
+    call = client.models.calls[0]
+    assert call["model"] == "gemini-2.0-flash"
+    contents = call["contents"]
+    assert contents[0] == "choose a framing"
+    assert len(contents) == 3
+    assert all(part.inline_data.mime_type == "image/jpeg" for part in contents[1:])
+    assert all(part.inline_data.data == JPEG for part in contents[1:])
+
+
+def test_generate_with_images_accepts_raw_bytes() -> None:
+    client = _FakeClient(lambda _kw: _FakeResponse("ok"))
+    gc.generate_with_images("p", [JPEG], settings=_settings(), client=client)
+    assert client.models.calls[0]["contents"][1].inline_data.data == JPEG
+
+
+def test_generate_with_images_rejects_empty_prompt_without_calling() -> None:
+    client = _FakeClient(lambda _kw: _FakeResponse("ok"))
+    with pytest.raises(ValueError):
+        gc.generate_with_images("  ", [JPEG], settings=_settings(), client=client)
+    assert client.models.calls == []
+
+
+@pytest.mark.parametrize(
+    "images",
+    [
+        [],
+        [b""],
+        [JPEG] * (gc.MAX_VISION_IMAGES + 1),
+        [b"x" * (gc.MAX_VISION_IMAGE_BYTES + 1)],
+        [b"x" * 700_000] * 4,  # each under the per-image cap, over the total cap
+    ],
+)
+def test_generate_with_images_enforces_the_payload_bounds(images: list[bytes]) -> None:
+    client = _FakeClient(lambda _kw: _FakeResponse("ok"))
+    with pytest.raises(ValueError):
+        gc.generate_with_images("p", images, settings=_settings(), client=client)
+    # An oversized payload is rejected locally: nothing is uploaded.
+    assert client.models.calls == []
+
+
+def test_generate_with_images_keeps_the_free_tier_allowlist() -> None:
+    with mock.patch.dict(
+        os.environ,
+        {
+            "GEMINI_API_KEY": "test-key-not-real",
+            "GEMINI_MODEL": "gemini-3.1-pro-preview",
+        },
+        clear=True,
+    ):
+        client = _FakeClient(lambda _kw: _FakeResponse("no"))
+        with pytest.raises(gc.GeminiModelNotAllowedError):
+            gc.generate_with_images("p", [JPEG], client=client)
+        assert client.models.calls == []
+
+
+def test_generate_with_images_does_not_retry_quota_errors() -> None:
+    client = _FakeClient(lambda _kw: _client_error(429))
+    with pytest.raises(gc.GeminiQuotaError):
+        gc.generate_with_images("p", [JPEG], settings=_settings(), client=client)
+    assert len(client.models.calls) == 1
+
+
 # --- Secret hygiene ------------------------------------------------------
 
 

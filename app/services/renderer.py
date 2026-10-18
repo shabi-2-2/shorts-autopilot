@@ -25,11 +25,20 @@ Guarantees:
 
 from __future__ import annotations
 
+import logging
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
+from app.services.framing import (
+    DEFAULT_TARGET_HEIGHT,
+    DEFAULT_TARGET_WIDTH,
+    ClipFraming,
+    CropGeometry,
+    FramingValidationError,
+    compute_crop_geometry,
+)
 from app.services.media import (
     MediaInfo,
     MediaToolError,
@@ -39,14 +48,18 @@ from app.services.media import (
 )
 from app.services.transcription import TranscriptSegment
 
-DEFAULT_WIDTH = 1080
-DEFAULT_HEIGHT = 1920
+logger = logging.getLogger(__name__)
+
+DEFAULT_WIDTH = DEFAULT_TARGET_WIDTH
+DEFAULT_HEIGHT = DEFAULT_TARGET_HEIGHT
 DEFAULT_FPS = 30
 DEFAULT_CRF = 23
 DEFAULT_PRESET = "veryfast"
 DEFAULT_AUDIO_BITRATE = "128k"
 DEFAULT_RENDER_TIMEOUT = 900.0
 
+#: The pre-Phase-3.2 render strategies, chosen per request. They remain the
+#: fallback used when the plan carries no framing for a clip.
 VALID_STRATEGIES = frozenset({"crop", "pad"})
 
 # --- Caption styling ------------------------------------------------------
@@ -106,7 +119,13 @@ class RenderOutputError(RenderError):
 
 @dataclass(frozen=True)
 class RenderOptions:
-    """How to turn a slice of the source into a vertical clip."""
+    """How to turn a slice of the source into a vertical clip.
+
+    ``strategy`` is the request-level fallback (``crop`` or ``pad``).
+    ``framing`` is the per-clip, Gemini-directed decision from Phase 3.2: when
+    it is set it *is* the geometry, and ``strategy`` is ignored for this clip so
+    the crop is never applied twice or overridden.
+    """
 
     width: int = DEFAULT_WIDTH
     height: int = DEFAULT_HEIGHT
@@ -117,6 +136,7 @@ class RenderOptions:
     audio_bitrate: str = DEFAULT_AUDIO_BITRATE
     burn_captions: bool = False
     timeout_seconds: float = DEFAULT_RENDER_TIMEOUT
+    framing: ClipFraming | None = None
 
 
 @dataclass(frozen=True)
@@ -138,6 +158,8 @@ class RenderResult:
     height: int
     duration: float
     captions_burned: bool
+    framing: ClipFraming | None = None
+    crop_geometry: CropGeometry | None = None
 
 
 def caption_style_metrics(options: RenderOptions | None = None) -> dict[str, float]:
@@ -210,33 +232,48 @@ DEFAULT_CAPTION_MAX_CHARS_PER_LINE = int(
 )
 
 
-def build_video_filter(options: RenderOptions, subtitle_path: Path | None) -> str:
+def build_video_filter(
+    options: RenderOptions,
+    subtitle_path: Path | None,
+    *,
+    source_size: tuple[int, int] | None = None,
+) -> str:
     """Build the FFmpeg ``-vf`` filter chain (a single argv element).
 
-    The chain is deterministic for a given input size and strategy.
+    The chain is deterministic for a given input size and strategy. When
+    ``options.framing`` is set, the Gemini-chosen framing defines the geometry
+    and the request-level ``strategy`` is not applied at all, so the crop can
+    never be applied twice or silently overridden.
+
+    Raises:
+        InvalidRenderRequestError: unknown legacy strategy, or a framing that
+            cannot be turned into geometry (missing/invalid source size).
     """
-    if options.strategy not in VALID_STRATEGIES:
-        raise InvalidRenderRequestError(
-            f"Unknown strategy {options.strategy!r}; expected one of "
-            f"{sorted(VALID_STRATEGIES)}."
-        )
+    if options.framing is not None:
+        chain = _framing_chain(options, source_size)
+    else:
+        if options.strategy not in VALID_STRATEGIES:
+            raise InvalidRenderRequestError(
+                f"Unknown strategy {options.strategy!r}; expected one of "
+                f"{sorted(VALID_STRATEGIES)}."
+            )
 
-    width, height = options.width, options.height
-    if options.strategy == "crop":
-        # Scale up to cover, then center-crop to the target aspect.
-        chain = (
-            f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-            f"crop={width}:{height}"
-        )
-    else:  # pad
-        # Scale down to fit, then pad the remaining space.
-        chain = (
-            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
-        )
+        width, height = options.width, options.height
+        if options.strategy == "crop":
+            # Scale up to cover, then center-crop to the target aspect.
+            chain = (
+                f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+                f"crop={width}:{height}"
+            )
+        else:  # pad
+            # Scale down to fit, then pad the remaining space.
+            chain = (
+                f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
+            )
 
-    if options.fps and options.fps > 0:
-        chain += f",fps={options.fps}"
+        if options.fps and options.fps > 0:
+            chain += f",fps={options.fps}"
 
     if subtitle_path is not None:
         # The style string is escaped for the filtergraph exactly like a path:
@@ -246,6 +283,35 @@ def build_video_filter(options: RenderOptions, subtitle_path: Path | None) -> st
         style = escape_filter_path(build_caption_style(options))
         chain += f",subtitles=filename={escaped}:force_style={style}"
 
+    return chain
+
+
+def _framing_chain(
+    options: RenderOptions, source_size: tuple[int, int] | None
+) -> str:
+    """Build the geometry-driven chain for a per-clip framing."""
+    framing = options.framing
+    assert framing is not None  # guarded by the caller
+
+    if source_size is None:
+        raise InvalidRenderRequestError(
+            f"The plan requested a {framing.strategy!r} framing but the source "
+            f"dimensions are unknown, so the crop geometry cannot be computed."
+        )
+
+    try:
+        geometry = compute_crop_geometry(
+            framing,
+            source_width=source_size[0],
+            source_height=source_size[1],
+            target_width=options.width,
+            target_height=options.height,
+        )
+    except FramingValidationError as exc:
+        raise InvalidRenderRequestError(f"Invalid framing: {exc}") from None
+
+    chain = geometry.filter_chain(fps=options.fps)
+    logger.info("Applied clip framing: %s", geometry.describe())
     return chain
 
 
@@ -489,6 +555,7 @@ def build_ffmpeg_args(
     options: RenderOptions,
     has_audio: bool,
     subtitle_path: Path | None,
+    source_size: tuple[int, int] | None = None,
 ) -> list[str]:
     """Assemble the FFmpeg argument list for one clip.
 
@@ -498,7 +565,9 @@ def build_ffmpeg_args(
     if duration <= 0:
         raise InvalidRenderRequestError("end must be greater than start.")
 
-    video_filter = build_video_filter(options, subtitle_path)
+    video_filter = build_video_filter(
+        options, subtitle_path, source_size=source_size
+    )
 
     args: list[str] = [
         "-hide_banner",
@@ -568,9 +637,11 @@ def render_clip(
             f"{info.duration:.2f}s."
         )
 
+    source_size = _source_size(info)
     use_subtitles = bool(opts.burn_captions and caption_cues)
     subtitle_path: Path | None = None
     caption_path: Path | None = None
+    crop_geometry: CropGeometry | None = None
 
     out.parent.mkdir(parents=True, exist_ok=True)
 
@@ -608,7 +679,19 @@ def render_clip(
         options=opts,
         has_audio=info.has_audio,
         subtitle_path=subtitle_path,
+        source_size=source_size,
     )
+
+    if opts.framing is not None and source_size is not None:
+        # Record exactly what was applied so callers (and tests) can verify the
+        # chosen crop reached the pixels instead of being silently dropped.
+        crop_geometry = compute_crop_geometry(
+            opts.framing,
+            source_width=source_size[0],
+            source_height=source_size[1],
+            target_width=opts.width,
+            target_height=opts.height,
+        )
 
     try:
         proc = run_ffmpeg(args, timeout=opts.timeout_seconds, ffmpeg_path=ffmpeg_path)
@@ -632,7 +715,18 @@ def render_clip(
         height=opts.height,
         duration=round(end - start, 3),
         captions_burned=use_subtitles,
+        framing=opts.framing,
+        crop_geometry=crop_geometry,
     )
+
+
+def _source_size(info: MediaInfo) -> tuple[int, int] | None:
+    """The source frame size, when ffprobe reported usable dimensions."""
+    if info.width is None or info.height is None:
+        return None
+    if info.width < 2 or info.height < 2:
+        return None
+    return (int(info.width), int(info.height))
 
 
 def _validate_output(out: Path, opts: RenderOptions, *, expected_duration: float) -> None:

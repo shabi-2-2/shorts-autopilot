@@ -9,16 +9,20 @@ Design rules enforced here:
   request is made. Paid-only models are rejected before hitting the network.
 * There is deliberately NO automatic fallback to another model and NO retry of
   quota failures. A quota error is surfaced to the caller so a human decides.
-* No paid features (grounding, context caching, image/video tools) are used.
-* Only short, text-only prompts belong here. Do not send personal or sensitive
-  footage through this module.
+* No paid features (grounding, context caching, image/video generation) are used.
+* Short text prompts are the default. The single exception is the bounded
+  framing analysis (:func:`generate_with_images`), which sends a few
+  downscaled stills of the user's own video so the model can judge subject
+  placement. It is opt-in, hard-capped in count and size, and never runs
+  unless the caller asks for it. Audio, video and full-resolution frames are
+  never sent.
 """
 
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Sequence
 
 from google import genai
 from google.genai import errors as genai_errors
@@ -43,6 +47,26 @@ DEFAULT_MODEL = "gemini-2.0-flash"
 # ``GeminiResponseTruncatedError`` raised below rather than guessing.
 MAX_OUTPUT_TOKENS = 512
 TEMPERATURE = 0.7
+
+# Hard bounds for the optional image prompts (the bounded framing analysis).
+# Enforced before any request is built so an oversized payload is rejected
+# locally instead of being uploaded.
+MIME_JPEG = "image/jpeg"
+MAX_VISION_IMAGES = 4
+MAX_VISION_IMAGE_BYTES = 700_000
+MAX_VISION_TOTAL_BYTES = 2_500_000
+
+
+@dataclass(frozen=True)
+class InlineImage:
+    """A small inline image attached to one prompt.
+
+    Only used by the bounded framing analysis. The bytes never leave the
+    process except as part of the validated request below.
+    """
+
+    data: bytes
+    mime_type: str = MIME_JPEG
 
 
 class GeminiConfigurationError(RuntimeError):
@@ -208,7 +232,104 @@ def generate_short_text(
 
     resolved = settings or resolve_settings()
     active_client = client or build_client(resolved)
+    return _generate(
+        prompt,
+        resolved=resolved,
+        client=active_client,
+        max_output_tokens=max_output_tokens,
+        response_mime_type=response_mime_type,
+        response_schema=response_schema,
+    )
 
+
+def generate_with_images(
+    prompt: str,
+    images: Sequence[InlineImage] | Sequence[bytes],
+    *,
+    settings: GeminiSettings | None = None,
+    client: genai.Client | None = None,
+    max_output_tokens: int = MAX_OUTPUT_TOKENS,
+    response_mime_type: str | None = None,
+    response_schema: dict[str, Any] | None = None,
+) -> str:
+    """Send one prompt together with a small, bounded set of inline images.
+
+    This is the only place in the project that sends image data to Gemini. It
+    exists for the bounded framing analysis, which needs to *see* stills to make
+    an honest subject-placement decision. Callers must keep the payload small:
+    the number and size of images are validated here and rejected outright when
+    they exceed the caps, so a long source can never become an unbounded upload.
+
+    The free-tier allowlist, the no-retry rule and the no-model-fallback rule are
+    identical to :func:`generate_short_text`; both share the same request path.
+
+    Raises:
+        ValueError: no images, too many images, or the payload exceeds its cap.
+        Whatever :func:`generate_short_text` raises for API/config failures.
+    """
+    if not prompt or not prompt.strip():
+        raise ValueError("prompt must be a non-empty string")
+
+    parts = _inline_image_parts(images)
+
+    resolved = settings or resolve_settings()
+    active_client = client or build_client(resolved)
+    return _generate(
+        [prompt, *parts],
+        resolved=resolved,
+        client=active_client,
+        max_output_tokens=max_output_tokens,
+        response_mime_type=response_mime_type,
+        response_schema=response_schema,
+    )
+
+
+def _inline_image_parts(
+    images: Sequence[InlineImage] | Sequence[bytes],
+) -> list[types.Part]:
+    """Validate the image payload and convert it into inline content parts."""
+    items = [
+        image if isinstance(image, InlineImage) else InlineImage(data=image)
+        for image in images
+    ]
+    if not items:
+        raise ValueError("at least one image is required")
+    if len(items) > MAX_VISION_IMAGES:
+        raise ValueError(
+            f"at most {MAX_VISION_IMAGES} images may be sent per request "
+            f"(got {len(items)})"
+        )
+
+    parts: list[types.Part] = []
+    total = 0
+    for index, image in enumerate(items):
+        if not image.data:
+            raise ValueError(f"image {index} is empty")
+        if len(image.data) > MAX_VISION_IMAGE_BYTES:
+            raise ValueError(
+                f"image {index} is {len(image.data)} bytes, over the "
+                f"{MAX_VISION_IMAGE_BYTES} byte limit"
+            )
+        total += len(image.data)
+        parts.append(types.Part.from_bytes(data=image.data, mime_type=image.mime_type))
+    if total > MAX_VISION_TOTAL_BYTES:
+        raise ValueError(
+            f"image payload is {total} bytes, over the "
+            f"{MAX_VISION_TOTAL_BYTES} byte limit"
+        )
+    return parts
+
+
+def _generate(
+    contents: Any,
+    *,
+    resolved: GeminiSettings,
+    client: genai.Client,
+    max_output_tokens: int,
+    response_mime_type: str | None,
+    response_schema: dict[str, Any] | None,
+) -> str:
+    """Shared request path for text-only and image prompts."""
     config_kwargs: dict[str, Any] = {
         "max_output_tokens": max_output_tokens,
         "temperature": TEMPERATURE,
@@ -220,9 +341,9 @@ def generate_short_text(
     config = types.GenerateContentConfig(**config_kwargs)
 
     try:
-        response = active_client.models.generate_content(
+        response = client.models.generate_content(
             model=resolved.model,
-            contents=prompt,
+            contents=contents,
             config=config,
         )
     except genai_errors.ClientError as exc:

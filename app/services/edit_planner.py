@@ -11,7 +11,17 @@ trusted:
 * clip length must fall within MIN/MAX bounds,
 * text fields must be non-empty strings of bounded length,
 * clips must not overlap unless each overlap is explicitly justified,
-* the number of clips is capped.
+* the number of clips is capped,
+* an optional per-clip ``framing`` is validated by
+  :mod:`app.services.framing` (strategy, and normalized focal coordinates that
+  must be present for ``subject_crop`` and inside ``[0, 1]``).
+
+Framing evidence
+----------------
+This planning call is text-only, so it can only reason about the source and
+target *dimensions*. It is told so explicitly and must not claim to have looked
+at the video; the visually-informed strategy choice is a separate, bounded step
+(see :mod:`app.services.framing_planner`).
 
 Untrusted-input handling
 ------------------------
@@ -39,6 +49,14 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from app.services.framing import (
+    DEFAULT_TARGET_SIZE,
+    FRAMING_RESPONSE_SCHEMA,
+    SOURCE_PLAN,
+    ClipFraming,
+    FramingValidationError,
+    parse_framing,
+)
 from app.services.gemini_client import (
     GeminiSettings,
     generate_short_text,
@@ -85,6 +103,7 @@ EDIT_PLAN_RESPONSE_SCHEMA: dict[str, Any] = {
                     "rationale": {"type": "string"},
                     "caption": {"type": "string"},
                     "justification": {"type": "string"},
+                    "framing": FRAMING_RESPONSE_SCHEMA,
                 },
                 "required": [
                     "start",
@@ -118,7 +137,13 @@ class EditPlanValidationError(EditPlanError):
 
 @dataclass(frozen=True)
 class ClipPlan:
-    """One self-contained clip selected from the source video."""
+    """One self-contained clip selected from the source video.
+
+    ``framing`` is the validated crop/framing decision for this clip, or
+    ``None`` when the model did not choose one. ``None`` is the backwards
+    compatible case: the renderer falls back to the render request's own
+    ``strategy`` (the pre-Phase-3.2 behaviour).
+    """
 
     start: float
     end: float
@@ -127,6 +152,7 @@ class ClipPlan:
     rationale: str
     caption: str
     justification: str | None = None
+    framing: ClipFraming | None = None
 
     @property
     def duration(self) -> float:
@@ -135,20 +161,39 @@ class ClipPlan:
 
 @dataclass(frozen=True)
 class EditPlan:
-    """A validated set of clips for one source video."""
+    """A validated set of clips for one source video.
+
+    ``source_width``/``source_height`` are the probed source dimensions, when
+    they are known. They are recorded on the plan so the crop geometry is
+    reproducible from the plan alone.
+    """
 
     clips: tuple[ClipPlan, ...]
     source_duration: float
     model: str | None = None
+    source_width: int | None = None
+    source_height: int | None = None
+
+    @property
+    def source_aspect_ratio(self) -> float | None:
+        """Source width / height, or ``None`` when the size is unknown."""
+        if not self.source_width or not self.source_height:
+            return None
+        return round(self.source_width / self.source_height, 4)
 
 
 def build_edit_plan_prompt(
     segments: tuple[TranscriptSegment, ...] | list[TranscriptSegment],
     source_duration: float,
+    *,
+    source_size: tuple[int, int] | None = None,
+    target_size: tuple[int, int] = DEFAULT_TARGET_SIZE,
 ) -> str:
     """Build the planning prompt.
 
-    The transcript is embedded as delimited, untrusted data.
+    The transcript is embedded as delimited, untrusted data. When the source
+    dimensions are known they are included so the framing decision can at least
+    be dimension-aware; the model is told it has not seen any frames.
     """
     lines = []
     for seg in segments:
@@ -157,6 +202,33 @@ def build_edit_plan_prompt(
             continue
         lines.append(f"[{seg.start:.2f}-{seg.end:.2f}] {text}")
     transcript_body = "\n".join(lines) if lines else "(no speech detected)"
+
+    target_width, target_height = target_size
+    if source_size:
+        source_width, source_height = source_size
+        aspect = source_width / source_height if source_height else 0.0
+        dimensions = (
+            f"SOURCE FRAME: {source_width}x{source_height} (aspect "
+            f"{aspect:.3f}; 1.778 = wide, 0.563 = already 9:16)\n"
+        )
+    else:
+        dimensions = "SOURCE FRAME: unknown\n"
+    framing_rules = (
+        f"TARGET FRAME: {target_width}x{target_height} (vertical 9:16)\n\n"
+        "FRAMING:\n"
+        "- Give every clip a \"framing\" object with a \"strategy\".\n"
+        '- "fill_crop" fills the target frame and crops the excess. It is the '
+        "safe default when the source is portrait or near 9:16.\n"
+        '- "fit_pad" keeps the ENTIRE source frame and pads the rest with '
+        "black. Prefer it when the source is much wider than 9:16 and cropping "
+        "would remove content.\n"
+        '- "subject_crop" crops around a focal point and REQUIRES "focal_x" '
+        "and \"focal_y\" (normalized 0..1 of the source frame).\n"
+        "- You have NOT been shown any frames, so you cannot know where a "
+        "subject is. Do NOT use subject_crop and do NOT claim to have looked "
+        "at the video. Choose fill_crop or fit_pad from the dimensions above.\n"
+        "- Keep \"reason\" under 200 characters.\n\n"
+    )
 
     return (
         "You are an assistant that selects short, self-contained clips from a "
@@ -190,10 +262,18 @@ def build_edit_plan_prompt(
         '      "title": "<short descriptive title>",\n'
         '      "rationale": "<why this clip is compelling and self-contained>",\n'
         '      "caption": "<caption text grounded in the transcript>",\n'
-        '      "justification": "<optional; only for overlapping clips>"\n'
+        '      "justification": "<optional; only for overlapping clips>",\n'
+        '      "framing": {\n'
+        '        "strategy": "fill_crop" | "fit_pad" | "subject_crop",\n'
+        '        "focal_x": <optional number 0..1>,\n'
+        '        "focal_y": <optional number 0..1>,\n'
+        '        "reason": "<short justification>"\n'
+        "      }\n"
         "    }\n"
         "  ]\n"
         "}\n\n"
+        f"{dimensions}"
+        f"{framing_rules}"
         "----- BEGIN UNTRUSTED TRANSCRIPT -----\n"
         f"{transcript_body}\n"
         "----- END UNTRUSTED TRANSCRIPT -----\n"
@@ -204,6 +284,8 @@ def plan_edits(
     segments: tuple[TranscriptSegment, ...] | list[TranscriptSegment],
     source_duration: float,
     *,
+    source_size: tuple[int, int] | None = None,
+    target_size: tuple[int, int] = DEFAULT_TARGET_SIZE,
     settings: GeminiSettings | None = None,
     client: Any | None = None,
 ) -> EditPlan:
@@ -217,7 +299,9 @@ def plan_edits(
         raise EditPlanValidationError("source_duration must be positive.")
 
     resolved = settings or resolve_settings()
-    prompt = build_edit_plan_prompt(segments, source_duration)
+    prompt = build_edit_plan_prompt(
+        segments, source_duration, source_size=source_size, target_size=target_size
+    )
 
     raw = generate_short_text(
         prompt,
@@ -229,12 +313,21 @@ def plan_edits(
     )
 
     return parse_edit_plan(
-        raw, source_duration=source_duration, model=resolved.model
+        raw,
+        source_duration=source_duration,
+        model=resolved.model,
+        source_width=source_size[0] if source_size else None,
+        source_height=source_size[1] if source_size else None,
     )
 
 
 def parse_edit_plan(
-    raw_text: str, *, source_duration: float, model: str | None = None
+    raw_text: str,
+    *,
+    source_duration: float,
+    model: str | None = None,
+    source_width: int | None = None,
+    source_height: int | None = None,
 ) -> EditPlan:
     """Parse and fully validate a raw model response into an EditPlan."""
     if source_duration <= 0:
@@ -260,7 +353,11 @@ def parse_edit_plan(
     _check_overlaps(clips)
 
     return EditPlan(
-        clips=tuple(clips), source_duration=float(source_duration), model=model
+        clips=tuple(clips),
+        source_duration=float(source_duration),
+        model=model,
+        source_width=source_width,
+        source_height=source_height,
     )
 
 
@@ -351,6 +448,7 @@ def _parse_clip(item: Any, index: int, source_duration: float) -> ClipPlan:
     )
     caption = _require_text(item.get("caption"), index, "caption", MAX_CAPTION_CHARS)
     justification = _optional_text(item.get("justification"), MAX_RATIONALE_CHARS)
+    framing = _parse_clip_framing(item.get("framing"), index)
 
     return ClipPlan(
         start=round(start, 3),
@@ -360,7 +458,22 @@ def _parse_clip(item: Any, index: int, source_duration: float) -> ClipPlan:
         rationale=rationale,
         caption=caption,
         justification=justification,
+        framing=framing,
     )
+
+
+def _parse_clip_framing(value: Any, index: int) -> ClipFraming | None:
+    """Validate one clip's framing, or return ``None`` when it is absent.
+
+    Absent framing is the backwards compatible case (an older or mocked plan
+    simply keeps the render request's strategy). A *present but invalid* framing
+    is rejected outright: an out-of-range focal point or an unknown strategy
+    must never quietly become a crop somewhere unintended.
+    """
+    try:
+        return parse_framing(value, source=SOURCE_PLAN)
+    except FramingValidationError as exc:
+        raise EditPlanValidationError(f"Clip {index} framing is invalid: {exc}") from None
 
 
 def _check_overlaps(clips: list[ClipPlan]) -> None:

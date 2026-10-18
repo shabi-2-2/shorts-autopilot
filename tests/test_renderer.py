@@ -819,3 +819,173 @@ def test_srt_timestamps_are_clip_relative(tmp_path: Path) -> None:
     assert dest.read_text(encoding="utf-8").startswith(
         "1\n00:00:00,000 --> 00:00:02,500\n"
     )
+
+
+# --- Phase 3.2: per-clip framing -----------------------------------------
+
+
+def _framing(strategy: str = "fill_crop", **overrides):
+    from app.services.framing import ClipFraming
+
+    return ClipFraming(strategy=strategy, **overrides)
+
+
+def test_framing_requires_source_dimensions() -> None:
+    options = RenderOptions(framing=_framing())
+    with pytest.raises(InvalidRenderRequestError) as exc:
+        build_video_filter(options, None)
+    assert "source dimensions" in str(exc.value)
+
+
+def test_fill_crop_framing_chain_crops_once_then_scales() -> None:
+    chain = build_video_filter(
+        RenderOptions(framing=_framing()), None, source_size=(1920, 1080)
+    )
+    assert chain == "crop=608:1080:656:0,scale=1080:1920,fps=30"
+    assert chain.count("crop=") == 1
+    assert "force_original_aspect_ratio" not in chain
+
+
+def test_subject_crop_framing_chain_uses_the_focal_point() -> None:
+    chain = build_video_filter(
+        RenderOptions(framing=_framing("subject_crop", focal_x=0.2, focal_y=0.5)),
+        None,
+        source_size=(1920, 1080),
+    )
+    assert chain == "crop=608:1080:80:0,scale=1080:1920,fps=30"
+
+
+def test_fit_pad_framing_chain_keeps_the_whole_frame() -> None:
+    chain = build_video_filter(
+        RenderOptions(framing=_framing("fit_pad")), None, source_size=(1920, 1080)
+    )
+    assert chain == "scale=1080:608,pad=1080:1920:0:656,fps=30"
+
+
+def test_framing_overrides_the_request_strategy_without_double_cropping() -> None:
+    """Gemini's framing is the geometry: the request strategy is not applied."""
+    chain = build_video_filter(
+        RenderOptions(strategy="pad", framing=_framing("subject_crop", focal_x=0.9)),
+        None,
+        source_size=(1920, 1080),
+    )
+    assert chain.startswith("crop=")
+    assert "pad=" not in chain
+    assert chain.count("crop=") == 1
+
+
+def test_no_framing_keeps_the_documented_legacy_chains() -> None:
+    crop = build_video_filter(RenderOptions(strategy="crop"), None, source_size=(1920, 1080))
+    pad = build_video_filter(RenderOptions(strategy="pad"), None, source_size=(1920, 1080))
+    assert crop == "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30"
+    assert pad == (
+        "scale=1080:1920:force_original_aspect_ratio=decrease,"
+        "pad=1080:1920:(ow-iw)/2:(oh-ih)/2,fps=30"
+    )
+
+
+def test_framing_chain_keeps_captions_appended_once() -> None:
+    chain = build_video_filter(
+        RenderOptions(burn_captions=True, framing=_framing("subject_crop", focal_x=0.3)),
+        Path("/tmp/caps.srt"),
+        source_size=(1920, 1080),
+    )
+    assert chain.count("subtitles=filename=") == 1
+    assert chain.index("crop=") < chain.index("subtitles=filename=")
+
+
+def test_build_args_forwards_the_framing_to_the_filter() -> None:
+    args = build_ffmpeg_args(
+        source=Path("src.mp4"),
+        start=0.0,
+        end=6.0,
+        output_path=Path("out.mp4"),
+        options=RenderOptions(framing=_framing("fit_pad")),
+        has_audio=True,
+        subtitle_path=None,
+        source_size=(1080, 1080),
+    )
+    chain = args[args.index("-vf") + 1]
+    assert chain == "scale=1080:1080,pad=1080:1920:0:420,fps=30"
+
+
+def test_invalid_framing_geometry_is_rejected() -> None:
+    # An odd target width cannot be encoded as yuv420p, so the chain is refused
+    # rather than silently producing a misaligned crop.
+    with pytest.raises(InvalidRenderRequestError):
+        build_video_filter(
+            RenderOptions(width=1081, framing=_framing()), None, source_size=(1920, 1080)
+        )
+
+
+def test_render_clip_applies_the_framing_and_reports_the_geometry(
+    monkeypatch, tmp_path: Path
+) -> None:
+    src = tmp_path / "clip.mp4"
+    src.write_bytes(b"data")
+    out = tmp_path / "out.mp4"
+    captured: dict = {}
+    _render_env(monkeypatch, out, captured)
+
+    result = render_clip(
+        src,
+        0.0,
+        10.0,
+        out,
+        options=RenderOptions(framing=_framing("subject_crop", focal_x=0.2, focal_y=0.5)),
+        source_info=_info(),
+    )
+
+    chain = captured["args"][captured["args"].index("-vf") + 1]
+    assert chain == "crop=404:720:54:0,scale=1080:1920,fps=30"
+    assert result.framing is not None
+    assert result.framing.strategy == "subject_crop"
+    assert result.crop_geometry is not None
+    assert result.crop_geometry.to_dict()["crop"] == [404, 720, 54, 0]
+
+
+def test_render_clip_with_framing_needs_known_source_dimensions(
+    monkeypatch, tmp_path: Path
+) -> None:
+    src = tmp_path / "clip.mp4"
+    src.write_bytes(b"data")
+    out = tmp_path / "out.mp4"
+    captured: dict = {}
+    _render_env(monkeypatch, out, captured)
+
+    unknown = MediaInfo(
+        path=src, duration=60.0, width=None, height=None, has_video=True, has_audio=True
+    )
+    with pytest.raises(InvalidRenderRequestError):
+        render_clip(
+            src,
+            0.0,
+            10.0,
+            out,
+            options=RenderOptions(framing=_framing()),
+            source_info=unknown,
+        )
+
+
+def test_render_logs_the_framing_numbers_only(monkeypatch, tmp_path: Path, caplog) -> None:
+    import logging
+
+    src = tmp_path / "clip.mp4"
+    src.write_bytes(b"data")
+    out = tmp_path / "out.mp4"
+    captured: dict = {}
+    _render_env(monkeypatch, out, captured)
+
+    with caplog.at_level(logging.INFO, logger="app.services.renderer"):
+        render_clip(
+            src,
+            0.0,
+            10.0,
+            out,
+            options=RenderOptions(framing=_framing("subject_crop", focal_x=0.2)),
+            source_info=_info(),
+        )
+
+    assert "Applied clip framing" in caplog.text
+    assert "subject_crop" in caplog.text
+    assert "crop=404x720+54+0" in caplog.text

@@ -114,6 +114,33 @@ def run_ffmpeg(
         ) from exc
 
 
+def run_ffmpeg_bytes(
+    args: list[str],
+    *,
+    timeout: float = DEFAULT_PROBE_TIMEOUT,
+    ffmpeg_path: str | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    """Run ffmpeg and capture raw stdout bytes (for piped image frames).
+
+    Identical guarantees to :func:`run_ffmpeg` (argument list, ``shell=False``),
+    but the output is binary instead of text.
+    """
+    exe = ffmpeg_path or resolve_ffmpeg()
+    try:
+        return subprocess.run(
+            [exe, *args],
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+    except FileNotFoundError as exc:  # pragma: no cover - resolve() guards this
+        raise FFmpegNotFoundError(f"Could not execute ffmpeg: {exc}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise MediaToolTimeoutError(
+            f"ffmpeg exceeded the {timeout:g}s timeout."
+        ) from exc
+
+
 def run_ffprobe(
     args: list[str],
     *,

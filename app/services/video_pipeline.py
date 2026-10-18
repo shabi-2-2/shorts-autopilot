@@ -12,6 +12,7 @@ edit planner.
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import sys
 import threading
@@ -23,6 +24,12 @@ from typing import Any, Callable
 
 from app.config import AppPaths, resolve_paths
 from app.services.edit_planner import EditPlan, plan_edits
+from app.services.frame_sampler import MAX_FRAMES_PER_CLIP, MAX_FRAMES_PER_JOB
+from app.services.framing import ClipFraming, CropGeometry
+from app.services.framing_planner import (
+    MAX_FRAMING_REQUESTS_PER_JOB,
+    plan_clip_framing,
+)
 from app.services.media import MediaInfo, extract_audio, probe_media
 from app.services.renderer import (
     CaptionCue,
@@ -31,6 +38,8 @@ from app.services.renderer import (
     build_caption_cues,
     render_clip,
 )
+
+logger = logging.getLogger(__name__)
 from app.services.transcription import (
     TranscriptionResult,
     WhisperConfig,
@@ -49,6 +58,7 @@ STAGE_PROBING = "probing"
 STAGE_EXTRACTING_AUDIO = "extracting_audio"
 STAGE_TRANSCRIBING = "transcribing"
 STAGE_PLANNING = "planning"
+STAGE_FRAMING = "framing"
 STAGE_RENDERING = "rendering"
 STAGE_DONE = "done"
 
@@ -82,6 +92,7 @@ class PipelineHooks:
     transcribe: Callable[..., TranscriptionResult] = transcribe
     plan: Callable[..., EditPlan] = plan_edits
     render: Callable[..., RenderResult] = render_clip
+    plan_framing: Callable[..., ClipFraming | None] = plan_clip_framing
 
 
 @dataclass(frozen=True)
@@ -97,6 +108,8 @@ class RenderedClip:
     caption: str
     output_path: Path
     caption_path: Path | None
+    framing: ClipFraming | None = None
+    crop_geometry: CropGeometry | None = None
 
 
 @dataclass(frozen=True)
@@ -608,12 +621,14 @@ def execute_pipeline(
 
     # 4. Ask Gemini for a validated edit plan.
     stage(STAGE_PLANNING)
+    source_size = _source_size(info)
     try:
         plan = deps.plan(
             transcript.segments,
             info.duration,
             settings=gemini_settings,
             client=gemini_client,
+            source_size=source_size,
         )
     except Exception as exc:  # noqa: BLE001
         raise PipelineError(
@@ -625,7 +640,19 @@ def execute_pipeline(
         json.dumps(_plan_to_dict(plan), indent=2), encoding="utf-8"
     )
 
-    # 5. Render each clip.
+    # 5. Resolve the framing for every clip (bounded, optional visual step).
+    stage(STAGE_FRAMING)
+    framings = _resolve_framings(
+        deps,
+        plan,
+        source,
+        source_size=source_size,
+        target_size=(opts.width, opts.height),
+        gemini_settings=gemini_settings,
+        gemini_client=gemini_client,
+    )
+
+    # 6. Render each clip.
     stage(STAGE_RENDERING)
     rendered: list[RenderedClip] = []
     for index, clip in enumerate(plan.clips):
@@ -637,6 +664,10 @@ def execute_pipeline(
         # must never produce an uncaptioned clip silently), so only request it
         # when this clip actually has captions.
         clip_options = opts if cues else replace(opts, burn_captions=False)
+        if framings[index] is not None:
+            # The framing is the geometry; the request-level strategy is not
+            # applied for this clip, so the crop cannot happen twice.
+            clip_options = replace(clip_options, framing=framings[index])
         output_path = artifacts_dir / f"clip_{index:02d}.mp4"
         try:
             result = deps.render(
@@ -664,6 +695,8 @@ def execute_pipeline(
                 caption=clip.caption,
                 output_path=result.output_path,
                 caption_path=result.caption_path,
+                framing=framings[index],
+                crop_geometry=result.crop_geometry,
             )
         )
 
@@ -678,6 +711,74 @@ def execute_pipeline(
         transcript_path=transcript_path,
         plan_path=plan_path,
     )
+
+
+def _source_size(info: MediaInfo) -> tuple[int, int] | None:
+    """The source frame size, when ffprobe reported usable dimensions."""
+    if info.width is None or info.height is None:
+        return None
+    if info.width < 2 or info.height < 2:
+        return None
+    return (int(info.width), int(info.height))
+
+
+def _resolve_framings(
+    deps: PipelineHooks,
+    plan: EditPlan,
+    source: Path,
+    *,
+    source_size: tuple[int, int] | None,
+    target_size: tuple[int, int],
+    gemini_settings: Any | None,
+    gemini_client: Any | None,
+) -> list[ClipFraming | None]:
+    """Resolve the effective framing for every clip, in plan order.
+
+    Precedence, so a decision is never silently replaced by a coincidence:
+
+    1. the bounded visual-analysis step (sampled stills), when enabled and
+       successful — it has the best evidence for subject placement;
+    2. the framing the text-only plan chose;
+    3. ``None``, meaning the renderer keeps the request-level strategy, which is
+       the pre-Phase-3.2 behaviour for a plan that carries no framing.
+
+    Framing is an enhancement, so this never fails the job: an unavailable
+    model, a rejected request or an unreadable source simply leaves the
+    previous decision in place. Requests and sampled frames are capped per job
+    and nothing is retried.
+    """
+    framings: list[ClipFraming | None] = []
+    requests_left = MAX_FRAMING_REQUESTS_PER_JOB
+    frames_left = MAX_FRAMES_PER_JOB
+
+    for index, clip in enumerate(plan.clips):
+        framing = clip.framing
+        if requests_left > 0 and frames_left > 0:
+            max_frames = min(MAX_FRAMES_PER_CLIP, frames_left)
+            requests_left -= 1
+            frames_left -= max_frames
+            try:
+                analysed = deps.plan_framing(
+                    source,
+                    clip.start,
+                    clip.end,
+                    source_size=source_size,
+                    target_size=target_size,
+                    settings=gemini_settings,
+                    client=gemini_client,
+                    context=clip.hook,
+                    max_frames=max_frames,
+                )
+            except Exception as exc:  # noqa: BLE001 - framing is best-effort
+                logger.warning(
+                    "Framing analysis failed for clip %d: %s", index, exc
+                )
+                analysed = None
+            if analysed is not None:
+                framing = analysed
+        framings.append(framing)
+
+    return framings
 
 
 def run_job(
@@ -752,6 +853,10 @@ def run_job(
                 "caption": clip.caption,
                 "output": str(clip.output_path),
                 "captions": str(clip.caption_path) if clip.caption_path else None,
+                "framing": clip.framing.to_dict() if clip.framing else None,
+                "crop": (
+                    clip.crop_geometry.to_dict() if clip.crop_geometry else None
+                ),
             }
             for clip in result.clips
         ],
@@ -781,6 +886,9 @@ def _plan_to_dict(plan: EditPlan) -> dict[str, Any]:
     return {
         "model": plan.model,
         "source_duration": plan.source_duration,
+        "source_width": plan.source_width,
+        "source_height": plan.source_height,
+        "source_aspect_ratio": plan.source_aspect_ratio,
         "clips": [
             {
                 "start": clip.start,
@@ -790,6 +898,7 @@ def _plan_to_dict(plan: EditPlan) -> dict[str, Any]:
                 "rationale": clip.rationale,
                 "caption": clip.caption,
                 "justification": clip.justification,
+                "framing": clip.framing.to_dict() if clip.framing else None,
             }
             for clip in plan.clips
         ],

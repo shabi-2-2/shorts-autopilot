@@ -95,10 +95,12 @@ locally. No YouTube, Gmail, or publishing code exists yet.
 
 Flow: `ffprobe` the file → extract mono 16 kHz audio with `ffmpeg` →
 transcribe locally with `whisper.cpp` → ask Gemini for a validated clip plan →
-render each clip to a 1080x1920 MP4 with `ffmpeg`.
+resolve each clip's framing (see Phase 3.2) → render each clip to a 1080x1920
+MP4 with `ffmpeg`.
 
-- Only transcript text and metadata are sent to Gemini. Source footage never
-  leaves the machine.
+- Only transcript text and metadata are sent to Gemini by default. Source
+  footage stays on the machine unless you explicitly opt into the bounded
+  visual framing step (Phase 3.2), which uploads a few downscaled stills.
 - Every clip plan field is re-validated locally: boundaries against the source
   duration, minimum/maximum clip length, required non-empty text fields, and
   non-overlapping cuts (overlaps allowed only with an explicit justification).
@@ -121,7 +123,8 @@ render each clip to a 1080x1920 MP4 with `ffmpeg`.
   heavy work runs in the background. The path must be a file directly inside the
   configured incoming directory (absolute paths, `..` traversal, symlink
   escapes, unknown extensions, and missing files are rejected with `400`,
-  `415`, or `404`).
+  `415`, or `404`). `strategy` is the fallback used only for clips the planner
+  did not frame; see *Adaptive cropping* below.
 - `GET /videos/jobs/{job_id}` — inspect status, stage, errors, and artifacts.
 
 ### Required manual setup
@@ -185,6 +188,62 @@ libass's defaults:
 The knobs live in the `CAPTION_*` constants at the top of
 `app/services/renderer.py`.
 
+### Adaptive cropping (Phase 3.2)
+
+Gemini chooses how each clip is framed for 9:16 and FFmpeg executes that choice
+deterministically. Framing is part of the validated plan (`plan.json`
+summarizes it) and is echoed per clip in the job status response.
+
+Strategies:
+
+| Strategy | What it does | FFmpeg chain |
+| --- | --- | --- |
+| `fill_crop` | Fills the 9:16 frame and crops the excess. The default. | `crop=W:H:X:Y,scale=1080:1920` |
+| `fit_pad` | Keeps the **entire** source frame and pads the rest with black. | `scale=W:H,pad=1080:1920:X:Y` |
+| `subject_crop` | Crops around an explicit normalized focal point. | `crop=W:H:X:Y,scale=1080:1920` |
+
+- Focal coordinates are normalized to the **source** frame: `(0,0)` top-left,
+  `(1,1)` bottom-right, `(0.5,0.5)` centre. Values outside `[0, 1]` are
+  **rejected** (with the clip index in the error), never clamped. The resulting
+  pixel window *is* clamped to the source bounds, so a valid focal point near an
+  edge still yields a valid crop.
+- The three strategies crop/pad exactly once. `crop`-then-`scale` is applied in
+  the source's own pixel space, so the window can never fall outside the frame
+  and the crop cannot be applied twice. Dimensions and offsets are even for the
+  yuv420p encode.
+- The per-clip framing takes precedence over the request-level
+  `strategy` (`crop`/`pad`) in `POST /videos/preview`, which remains the
+  fallback for a plan that carries no framing. Plans and mocked responses
+  without a `framing` field behave exactly as before.
+- Every clip logs the chosen strategy and its numeric crop window (no user
+  content, no keys): `Applied clip framing: subject_crop source=1920x1080
+  frame=1080x1920 crop=608x1080+22+0`.
+
+**Where the decision comes from.** The planning call is text-only, so it can
+only judge framing from the source and target dimensions; it is explicitly told
+it has not seen any frames and must not claim otherwise. Subject placement
+(`subject_crop`) needs to *see* the clip, which is the only reason the separate,
+bounded visual step exists:
+
+1. Up to 3 stills per clip are extracted locally with `ffmpeg` (downscaled to
+   480px wide, ≤ 400 KB each, ≤ 30 per job).
+2. Those stills are sent, together with one clip-scoped prompt, to the same
+   **free-tier** Gemini model (the allowlist in `app/services/gemini_models.py`
+   still applies — no paid model, no fallback, no retry).
+3. The reply is validated with the same rules as the plan; the framing is
+   attributed to `vision` instead of `plan`/`default` so a guess is never passed
+   off as evidence.
+
+This step is **off by default** because it uploads stills of your own video. Set
+`GEMINI_VISION_ENABLED=true` to enable it. When it is disabled, unavailable
+(no API key), over budget, or fails for any reason, the plan's own framing (or
+the request `strategy`) is used instead and the job still succeeds — framing is
+an enhancement, and a quota error never fails a render. The chosen provenance
+(`default` / `plan` / `vision`) is recorded on each clip, and no live
+subject-detection claim is made without it.
+
+Audio, full-resolution frames, and the source video itself are never uploaded.
+
 ## Project layout
 
 ```
@@ -192,7 +251,8 @@ app/            FastAPI application package
   config.py       Local path configuration
   main.py         App + health endpoint
   routers/videos.py   POST /videos/preview, GET /videos/jobs/{id}
-  services/       media, paths, transcription, edit_planner, renderer, video_pipeline,
+  services/       media, paths, transcription, edit_planner, framing,
+                  frame_sampler, framing_planner, renderer, video_pipeline,
                   gemini_client, gemini_models
 scripts/        Manual diagnostics (Gemini)
 tests/          Pytest test suite

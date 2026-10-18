@@ -104,10 +104,15 @@ def _hooks(
             raise transcribe_error
         return transcript or _transcript()
 
-    def plan(segments, duration, settings=None, client=None):
+    def plan(segments, duration, settings=None, client=None, source_size=None):
         if plan_error:
             raise plan_error
         return _plan()
+
+    def plan_framing(*args, **kwargs):
+        # Tests never touch the network: the visual framing step is stubbed out
+        # and simply reports "no visual decision".
+        return None
 
     def render(source, start, end, output, options=None, caption_cues=None, source_info=None):
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -133,6 +138,7 @@ def _hooks(
         transcribe=transcribe,
         plan=plan,
         render=render,
+        plan_framing=plan_framing,
     )
 
 
@@ -177,6 +183,7 @@ def test_pipeline_creates_caption_cues(tmp_path: Path) -> None:
         transcribe=hooks.transcribe,
         plan=hooks.plan,
         render=render,
+        plan_framing=hooks.plan_framing,
     )
 
     execute_pipeline("job2", src, paths=_paths(tmp_path), hooks=hooks)
@@ -197,6 +204,7 @@ def test_pipeline_probe_failure_recorded(tmp_path: Path) -> None:
         transcribe=hooks.transcribe,
         plan=hooks.plan,
         render=hooks.render,
+        plan_framing=hooks.plan_framing,
     )
     with pytest.raises(PipelineError) as exc:
         execute_pipeline("job3", src, paths=_paths(tmp_path), hooks=hooks)
@@ -632,3 +640,191 @@ def test_run_job_records_503_as_a_planning_failure(tmp_path: Path) -> None:
     # The message must not imply a model-name or configuration problem.
     assert "not found" not in error.lower()
     assert "allowlist" not in error.lower()
+
+
+# --- Phase 3.2: framing resolution ---------------------------------------
+
+from app.services.frame_sampler import MAX_FRAMES_PER_CLIP, MAX_FRAMES_PER_JOB
+from app.services.framing import (
+    SOURCE_PLAN,
+    SOURCE_VISION,
+    STRATEGY_FIT_PAD,
+    STRATEGY_SUBJECT_CROP,
+    ClipFraming,
+)
+from app.services.framing_planner import MAX_FRAMING_REQUESTS_PER_JOB
+from app.services.video_pipeline import STAGE_FRAMING
+
+
+def _framing_hooks(
+    tmp_path: Path,
+    *,
+    plan: EditPlan | None = None,
+    framing_result: ClipFraming | None = None,
+    framing_error: Exception | None = None,
+    probe_size: tuple[int, int] = (1280, 720),
+):
+    """Hooks whose framing step is recorded instead of executed."""
+    captured: dict = {"render_options": [], "framing_calls": 0, "plan_source_size": None}
+    base = _hooks(tmp_path)
+
+    def probe(source):
+        return MediaInfo(
+            path=Path(source),
+            duration=60.0,
+            width=probe_size[0],
+            height=probe_size[1],
+            has_video=True,
+            has_audio=True,
+        )
+
+    def planner(segments, duration, settings=None, client=None, source_size=None):
+        captured["plan_source_size"] = source_size
+        return plan if plan is not None else _plan()
+
+    def plan_framing(*args, **kwargs):
+        captured["framing_calls"] += 1
+        captured["framing_kwargs"] = kwargs
+        if framing_error is not None:
+            raise framing_error
+        return framing_result
+
+    def render(source, start, end, output, options=None, caption_cues=None, source_info=None):
+        captured["render_options"].append(options)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(b"clip")
+        return RenderResult(
+            output_path=Path(output),
+            caption_path=None,
+            width=1080,
+            height=1920,
+            duration=end - start,
+            captions_burned=False,
+            framing=options.framing if options else None,
+        )
+
+    hooks = PipelineHooks(
+        probe=probe,
+        extract_audio=base.extract_audio,
+        transcribe=base.transcribe,
+        plan=planner,
+        render=render,
+        plan_framing=plan_framing,
+    )
+    return hooks, captured
+
+
+def test_pipeline_passes_the_source_size_to_the_planner(tmp_path: Path) -> None:
+    src = _source(tmp_path)
+    hooks, captured = _framing_hooks(tmp_path)
+    execute_pipeline("job-size", src, paths=_paths(tmp_path), hooks=hooks)
+    assert captured["plan_source_size"] == (1280, 720)
+
+
+def test_visual_framing_is_applied_to_the_render(tmp_path: Path) -> None:
+    src = _source(tmp_path)
+    vision = ClipFraming(
+        strategy=STRATEGY_SUBJECT_CROP, focal_x=0.2, focal_y=0.5, source=SOURCE_VISION
+    )
+    hooks, captured = _framing_hooks(tmp_path, framing_result=vision)
+
+    result = execute_pipeline("job-vision", src, paths=_paths(tmp_path), hooks=hooks)
+
+    assert captured["framing_calls"] == 1
+    assert captured["render_options"][0].framing is vision
+    assert result.clips[0].framing is vision
+
+
+def test_framing_is_none_when_no_decision_was_made(tmp_path: Path) -> None:
+    """Backward compatibility: no framing means the request strategy is used."""
+    src = _source(tmp_path)
+    hooks, captured = _framing_hooks(tmp_path, framing_result=None)
+
+    result = execute_pipeline("job-none", src, paths=_paths(tmp_path), hooks=hooks)
+
+    assert captured["render_options"][0].framing is None
+    assert result.clips[0].framing is None
+
+
+def test_visual_framing_overrides_the_plan_framing(tmp_path: Path) -> None:
+    src = _source(tmp_path)
+    plan = replace(
+        _plan(),
+        clips=(replace(_plan().clips[0], framing=ClipFraming(strategy=STRATEGY_FIT_PAD, source=SOURCE_PLAN)),),
+    )
+    vision = ClipFraming(
+        strategy=STRATEGY_SUBJECT_CROP, focal_x=0.9, source=SOURCE_VISION
+    )
+    hooks, captured = _framing_hooks(tmp_path, plan=plan, framing_result=vision)
+
+    result = execute_pipeline("job-both", src, paths=_paths(tmp_path), hooks=hooks)
+
+    assert captured["render_options"][0].framing is vision
+    assert result.clips[0].framing.source == SOURCE_VISION
+
+
+def test_plan_framing_is_kept_when_visual_analysis_fails(tmp_path: Path) -> None:
+    src = _source(tmp_path)
+    planned = ClipFraming(strategy=STRATEGY_FIT_PAD, source=SOURCE_PLAN)
+    plan = replace(
+        _plan(), clips=(replace(_plan().clips[0], framing=planned),)
+    )
+    hooks, captured = _framing_hooks(
+        tmp_path, plan=plan, framing_error=RuntimeError("no API key")
+    )
+
+    result = execute_pipeline("job-fail", src, paths=_paths(tmp_path), hooks=hooks)
+
+    assert result.clips[0].framing is planned
+    assert captured["render_options"][0].framing is planned
+
+
+def test_framing_budget_is_bounded_per_job(tmp_path: Path) -> None:
+    src = _source(tmp_path)
+    clips = tuple(
+        replace(_plan().clips[0], start=float(i) * 11.0, end=float(i) * 11.0 + 10.0)
+        for i in range(MAX_FRAMING_REQUESTS_PER_JOB)
+    )
+    plan = replace(_plan(), clips=clips, source_duration=200.0)
+    hooks, captured = _framing_hooks(tmp_path, plan=plan)
+
+    execute_pipeline("job-budget", src, paths=_paths(tmp_path), hooks=hooks)
+
+    assert captured["framing_calls"] == MAX_FRAMING_REQUESTS_PER_JOB
+    requested = [
+        min(MAX_FRAMES_PER_CLIP, MAX_FRAMES_PER_JOB - index * MAX_FRAMES_PER_CLIP)
+        for index in range(MAX_FRAMING_REQUESTS_PER_JOB)
+    ]
+    assert captured["framing_kwargs"]["max_frames"] == requested[-1]
+    assert sum(requested) <= MAX_FRAMES_PER_JOB
+
+
+def test_run_job_records_framing_and_crop_metadata(tmp_path: Path) -> None:
+    src = _source(tmp_path)
+    store = JobStore()
+    job = store.create("clip.mp4", src)
+    vision = ClipFraming(
+        strategy=STRATEGY_SUBJECT_CROP, focal_x=0.2, focal_y=0.5, source=SOURCE_VISION
+    )
+    hooks, _ = _framing_hooks(tmp_path, framing_result=vision)
+
+    record = run_job(job.id, paths=_paths(tmp_path), store=store, hooks=hooks)
+
+    assert record.status == STATUS_SUCCEEDED
+    assert record.clips and record.clips[0]["framing"]["strategy"] == STRATEGY_SUBJECT_CROP
+    assert record.clips[0]["framing"]["source"] == SOURCE_VISION
+    assert record.clips[0]["crop"] is None  # the fake renderer reports no geometry
+
+
+def test_framing_stage_is_reported_and_ordered_before_rendering(tmp_path: Path) -> None:
+    src = _source(tmp_path)
+    hooks, _ = _framing_hooks(tmp_path)
+    seen: list[str] = []
+
+    execute_pipeline(
+        "job-stage", src, paths=_paths(tmp_path), hooks=hooks, on_stage=seen.append
+    )
+
+    assert STAGE_FRAMING == "framing"
+    assert STAGE_FRAMING in seen
+    assert seen.index(STAGE_FRAMING) < seen.index("rendering")
