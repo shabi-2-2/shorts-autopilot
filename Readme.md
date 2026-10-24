@@ -494,7 +494,20 @@ enqueued, the queue snapshots `title`, `description` and `hashtags` from the
 generated metadata (falling back to the caption only when metadata is absent).
 The existing `POST /publishing/queue` body still accepts `title`,
 `description` and `hashtags` overrides, which is the way to hand-edit metadata
-before an upload. The uploader maps those values to `snippet.title`,
+before an upload.
+
+Override semantics are deliberately safe: a **non-empty** override wins, while
+an omitted **or blank** override (`""`, whitespace, or `[]` for hashtags) falls
+back to the generated value. This prevents an automation that sends empty
+optional form fields from erasing valid generated metadata. Re-enqueueing a clip
+backfills only blank fields on an existing queued/scheduled/failed item, so a
+pre-Phase-7 queue row is repaired without overwriting a human edit. The same
+backfill runs immediately before upload for legacy items. If a queue item still
+has no usable title or description, the upload is refused with a clear failure
+instead of silently publishing a generic `Clip N` title or an empty
+description. Published/cancelled rows are never mutated.
+
+The uploader maps the saved queue values to `snippet.title`,
 `snippet.description` and `snippet.tags`; a description that already ends with
 its hashtags is not tagged twice. Privacy stays `private`/`unlisted` by default,
 and approval is still required.

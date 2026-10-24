@@ -190,16 +190,31 @@ def test_only_missing_description_hashtags_are_appended(tmp_path: Path) -> None:
     assert request.description.endswith("#viral")
 
 
-def test_build_upload_request_falls_back_to_clip_index(tmp_path: Path) -> None:
+def test_build_upload_request_refuses_missing_metadata(tmp_path: Path) -> None:
     item = _Item(title="", description=None, hashtags=(), clip_index=3, output_path="x")
-    request = build_upload_request(item, config=UploadConfig())
-    assert request.title == "Clip 3"
-    assert request.description == ""
+    with pytest.raises(YouTubeUploadError):
+        build_upload_request(item, config=UploadConfig())
+
+
+def test_build_upload_request_refuses_empty_description(tmp_path: Path) -> None:
+    item = _Item(
+        title="A real title",
+        description="   ",
+        hashtags=(),
+        clip_index=0,
+        output_path="x",
+    )
+    with pytest.raises(YouTubeUploadError):
+        build_upload_request(item, config=UploadConfig())
 
 
 def test_build_upload_request_truncates_long_title(tmp_path: Path) -> None:
     item = _Item(
-        title="x" * 250, description=None, hashtags=(), clip_index=0, output_path="x"
+        title="x" * 250,
+        description="A description.",
+        hashtags=(),
+        clip_index=0,
+        output_path="x",
     )
     assert len(build_upload_request(item, config=UploadConfig()).title) == 100
 

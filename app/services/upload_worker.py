@@ -229,6 +229,35 @@ def process_queue_item(
             now=moment,
         )
 
+    # A queue item created before Phase 7 (or with blank overrides) may have an
+    # empty snapshot even though the job record has valid generated metadata.
+    # Fill only the blank fields, then refuse to upload if the item is still
+    # unusable: never silently publish "Clip N" with an empty description.
+    claimed = publishing.backfill_item_metadata(store, claimed, now=moment)
+    missing = [
+        label
+        for label, value in (
+            ("title", claimed.title),
+            ("description", claimed.description),
+        )
+        if not (value or "").strip()
+    ]
+    if missing:
+        return _safe_fail(
+            store,
+            claimed,
+            claim_token=claim_token,
+            reason=(
+                "Queue item has no publishing "
+                + " or ".join(missing)
+                + "; refusing to upload a generic placeholder. Regenerate/enqueue "
+                "the clip after setting METADATA_ENABLED=true, or provide explicit "
+                "metadata on the queue item."
+            ),
+            upload_status=UPLOAD_FAILED,
+            now=moment,
+        )
+
     try:
         request = youtube_upload.build_upload_request(
             claimed, privacy_status=privacy_status, config=config

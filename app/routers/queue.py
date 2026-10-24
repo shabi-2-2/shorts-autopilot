@@ -88,9 +88,30 @@ class EnqueueRequest(BaseModel):
             "'scheduled'; otherwise it starts as 'queued'."
         ),
     )
-    title: str | None = Field(default=None, max_length=200)
-    description: str | None = Field(default=None, max_length=2000)
-    hashtags: list[str] | None = Field(default=None, max_length=30)
+    title: str | None = Field(
+        default=None,
+        max_length=200,
+        description=(
+            "Optional non-empty title override. Omitted or blank values use the "
+            "clip's generated title."
+        ),
+    )
+    description: str | None = Field(
+        default=None,
+        max_length=2000,
+        description=(
+            "Optional non-empty description override. Omitted or blank values "
+            "use the clip's generated description."
+        ),
+    )
+    hashtags: list[str] | None = Field(
+        default=None,
+        max_length=30,
+        description=(
+            "Optional non-empty hashtag override. Omitted or empty values use "
+            "the clip's generated hashtags."
+        ),
+    )
 
 
 class EnqueueResponse(BaseModel):

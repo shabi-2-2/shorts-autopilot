@@ -283,6 +283,43 @@ def normalize_hashtags(values: Iterable[str] | None) -> tuple[str, ...]:
     return tuple(seen)
 
 
+def _clean_override(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def resolve_publishing_fields(
+    clip: dict[str, Any] | None,
+    *,
+    title: str | None = None,
+    description: str | None = None,
+    hashtags: Iterable[str] | None = None,
+) -> tuple[str, str | None, tuple[str, ...]]:
+    """Resolve the effective queue metadata for one clip.
+
+    Semantics (Phase 7 regression fix):
+
+    * non-empty ``title``/``description`` overrides win, so intentional human
+      edits are preserved;
+    * an omitted (*or blank*) override falls back to the generated metadata on
+      the clip record, so an automation that sends empty optional form fields
+      can never erase a valid generated title/description;
+    * an empty hashtag override is treated as omitted for the same reason;
+    * when no generated description exists, the older caption remains the
+      fallback, preserving pre-Phase-7 jobs.
+    """
+    data = clip or {}
+    generated_title = _clean_override(data.get("title"))
+    generated_description = _clean_override(data.get("description")) or _clean_override(
+        data.get("caption")
+    )
+    generated_tags = normalize_hashtags(data.get("hashtags"))
+
+    resolved_title = _clean_override(title) or generated_title
+    resolved_description = _clean_override(description) or generated_description
+    resolved_tags = normalize_hashtags(hashtags) or generated_tags
+    return resolved_title, (resolved_description or None), resolved_tags
+
+
 # --- Service operations --------------------------------------------------------
 #
 # ``store`` is the shared :class:`~app.services.video_pipeline.JobStore`. It is
@@ -334,19 +371,14 @@ def enqueue_approved_clip(
             raise ScheduleValidationError("scheduled_for must be in the future.")
         status = QUEUE_SCHEDULED
 
-    resolved_title = title if title is not None else (clip.get("title") or "")
-    resolved_description = (
-        description
-        if description is not None
-        else (clip.get("description") or clip.get("caption"))
-    )
-    resolved_tags = (
-        normalize_hashtags(hashtags)
-        if hashtags is not None
-        else normalize_hashtags(clip.get("hashtags"))
+    resolved_title, resolved_description, resolved_tags = resolve_publishing_fields(
+        clip,
+        title=title,
+        description=description,
+        hashtags=hashtags,
     )
 
-    return store.enqueue_publish_item(
+    item, created = store.enqueue_publish_item(
         job_id=job_id,
         clip_index=clip_index,
         output_path=str(output),
@@ -357,6 +389,63 @@ def enqueue_approved_clip(
         scheduled_for=scheduled_for,
         now=moment,
     )
+
+    if not created:
+        # An older queue row (for example one created before Phase 7, or by a
+        # caller that sent empty overrides) may have a blank snapshot. Fill only
+        # its blank fields from the clip's effective metadata; never overwrite a
+        # non-empty human edit, and leave published items untouched.
+        item = store.fill_publish_item_metadata(
+            item.item_id,
+            title=resolved_title,
+            description=resolved_description,
+            hashtags=resolved_tags,
+            now=moment,
+        )
+    return item, created
+
+
+def backfill_item_metadata(
+    store: Any,
+    item: PublishQueueItem,
+    *,
+    now: float | None = None,
+) -> PublishQueueItem:
+    """Fill a queue item's blank metadata from its job clip, if possible.
+
+    This is the legacy-item safety net: a queue row created before Phase 7 (or
+    with blank overrides) may carry an empty title/description even though the
+    job record has valid generated metadata. Only blank fields are filled, so a
+    deliberate human edit on the queue item is never replaced. The caller must
+    still validate that the result is uploadable.
+    """
+    job = store.get(item.job_id)
+    clip = find_clip(job, item.clip_index)
+    title, description, tags = resolve_publishing_fields(clip)
+
+    current_title = (item.title or "").strip()
+    current_description = (item.description or "").strip()
+    current_tags = tuple(item.hashtags or ())
+
+    merged_title = current_title or title
+    merged_description = current_description or (description or "")
+    merged_tags = current_tags or tags
+
+    if (merged_title, merged_description, merged_tags) == (
+        current_title,
+        current_description,
+        current_tags,
+    ):
+        return item
+
+    store.fill_publish_item_metadata(
+        item.item_id,
+        title=merged_title,
+        description=merged_description or None,
+        hashtags=merged_tags,
+        now=_now(now),
+    )
+    return get_item(store, item.item_id)
 
 
 def get_item(store: Any, item_id: str) -> PublishQueueItem:

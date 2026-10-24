@@ -109,6 +109,40 @@ def test_enqueue_approved_clip_returns_201(api: Api) -> None:
     assert item["artifact_present"] is True
 
 
+def test_blank_enqueue_overrides_keep_generated_metadata(api: Api) -> None:
+    job, _ = _seed_job(api)
+    stored = api.store.get(job.id)
+    assert stored is not None
+    clip = dict(stored.clips[0])
+    clip.update(
+        {
+            "title": "Generated title",
+            "description": "Generated description.\n\n#tag",
+            "hashtags": ["tag"],
+        }
+    )
+    api.store.update(job.id, clips=[clip])
+
+    # This is the automation payload that produced the live failure: every
+    # optional field present but empty.
+    response = api.client.post(
+        "/publishing/queue",
+        json={
+            "job_id": job.id,
+            "clip_index": 0,
+            "title": "",
+            "description": "",
+            "hashtags": [],
+        },
+    )
+
+    assert response.status_code == 201
+    item = response.json()["item"]
+    assert item["title"] == "Generated title"
+    assert item["description"].startswith("Generated description.")
+    assert item["hashtags"] == ["tag"]
+
+
 def test_enqueue_is_idempotent(api: Api) -> None:
     job, _ = _seed_job(api)
 

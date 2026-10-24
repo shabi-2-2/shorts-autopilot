@@ -1067,6 +1067,72 @@ class JobStore:
             )
         return item, created
 
+    def fill_publish_item_metadata(
+        self,
+        item_id: str,
+        *,
+        title: str,
+        description: str | None,
+        hashtags: Any,
+        now: float | None = None,
+    ) -> PublishQueueItem:
+        """Fill *blank* snapshot fields on a mutable queue item.
+
+        Never overwrites a non-empty title/description/hashtags, so a deliberate
+        human edit survives. Published and cancelled items are left untouched;
+        a claimed/publishing item may be filled by the worker that owns its
+        claim (which is how legacy rows are repaired immediately before upload).
+        Additive and safe on an existing database.
+        """
+        moment = time.time() if now is None else now
+        tags_json = json.dumps(list(hashtags)) if hashtags else None
+        conn = self._get_connection()
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    UPDATE publishing_queue
+                    SET title = CASE
+                            WHEN TRIM(COALESCE(title, '')) = '' THEN ? ELSE title
+                        END,
+                        description = CASE
+                            WHEN TRIM(COALESCE(description, '')) = '' THEN ?
+                            ELSE description
+                        END,
+                        hashtags = CASE
+                            WHEN hashtags IS NULL OR hashtags IN ('', '[]') THEN ?
+                            ELSE hashtags
+                        END,
+                        updated_at = ?
+                    WHERE id = ? AND status IN (?, ?, ?, ?)
+                      AND (
+                        TRIM(COALESCE(title, '')) = ''
+                        OR TRIM(COALESCE(description, '')) = ''
+                        OR hashtags IS NULL OR hashtags IN ('', '[]')
+                      );
+                    """,
+                    (
+                        title,
+                        description,
+                        tags_json,
+                        moment,
+                        item_id,
+                        QUEUE_QUEUED,
+                        QUEUE_SCHEDULED,
+                        QUEUE_FAILED,
+                        QUEUE_PUBLISHING,
+                    ),
+                )
+        except sqlite3.DatabaseError as exc:
+            raise JobStoreError(
+                f"Failed to backfill metadata for queue item {item_id}: {exc}"
+            ) from exc
+
+        item = self.get_publish_item(item_id)
+        if item is None:
+            raise QueueItemNotFoundError(f"Unknown queue item: {item_id}")
+        return item
+
     def get_publish_item(self, item_id: str) -> PublishQueueItem | None:
         conn = self._get_connection()
         try:

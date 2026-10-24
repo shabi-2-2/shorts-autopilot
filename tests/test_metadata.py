@@ -368,6 +368,11 @@ def test_run_job_records_generated_publishing_fields(
     assert clip["hashtags"] == ["shorts", "topic"]
     assert clip["metadata"]["alternative_titles"] == ["One", "Two", "Three"]
 
+    stored = store.get(job.id)
+    assert stored is not None
+    assert stored.clips[0]["title"] == "Generated title"
+    assert stored.clips[0]["description"].startswith("A generated description")
+
     plan = json.loads(
         (Path(record.artifacts_dir) / "plan.json").read_text(encoding="utf-8")
     )

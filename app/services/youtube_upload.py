@@ -229,9 +229,12 @@ def build_upload_request(
 ) -> UploadRequest:
     """Turn a queue item into a validated :class:`UploadRequest`.
 
-    The title falls back to the clip index when the item has no title. Hashtags
-    are sent both as ``snippet.tags`` keywords and appended to the description so
-    they render as hashtags on YouTube.
+    Both a non-empty title and a non-empty description are required. A blank
+    queue snapshot is refused rather than silently uploading a generic
+    ``Clip N`` title with no description: the worker first backfills blank
+    fields from the job's generated metadata, and this guard catches anything
+    that is still unusable. Hashtags are sent both as ``snippet.tags`` keywords
+    and appended to the description so they render as hashtags on YouTube.
     """
     cfg = config or load_upload_config()
     resolved_privacy = (privacy_status or cfg.privacy_status).strip().lower()
@@ -242,9 +245,23 @@ def build_upload_request(
         )
 
     hashtags = tuple(str(t) for t in getattr(item, "hashtags", ()) or ())
-    title = (getattr(item, "title", "") or "").strip() or f"Clip {item.clip_index}"
+    title = (getattr(item, "title", "") or "").strip()
+    if not title:
+        raise YouTubeUploadError(
+            "Refusing to upload: the queue item has no title. Enqueue the clip "
+            "again so its generated metadata is snapshotted, or set an explicit "
+            "title on the queue item."
+        )
     title = title[:MAX_TITLE_LENGTH]
-    description = _compose_description(getattr(item, "description", None), hashtags)
+
+    raw_description = (getattr(item, "description", "") or "").strip()
+    if not raw_description:
+        raise YouTubeUploadError(
+            "Refusing to upload: the queue item has no description. Enqueue the "
+            "clip again so its generated metadata is snapshotted, or set an "
+            "explicit description on the queue item."
+        )
+    description = _compose_description(raw_description, hashtags)
 
     return UploadRequest(
         file_path=str(item.output_path),
