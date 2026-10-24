@@ -47,6 +47,13 @@ from app.services.framing_planner import (
     plan_clip_framing,
 )
 from app.services.media import MediaInfo, extract_audio, probe_media
+from app.services.metadata import (
+    ClipMetadata,
+    build_clip_context,
+    fallback_metadata,
+    generate_clip_metadata,
+    metadata_enabled,
+)
 from app.services.publishing import (
     QUEUE_CANCELLED,
     QUEUE_FAILED,
@@ -88,6 +95,7 @@ STAGE_TRANSCRIBING = "transcribing"
 STAGE_PLANNING = "planning"
 STAGE_FRAMING = "framing"
 STAGE_RENDERING = "rendering"
+STAGE_METADATA = "generating_metadata"
 STAGE_DONE = "done"
 
 
@@ -121,6 +129,7 @@ class PipelineHooks:
     plan: Callable[..., EditPlan] = plan_edits
     render: Callable[..., RenderResult] = render_clip
     plan_framing: Callable[..., ClipFraming | None] = plan_clip_framing
+    metadata: Callable[..., ClipMetadata] = generate_clip_metadata
 
 
 @dataclass(frozen=True)
@@ -138,6 +147,7 @@ class RenderedClip:
     caption_path: Path | None
     framing: ClipFraming | None = None
     crop_geometry: CropGeometry | None = None
+    metadata: ClipMetadata | None = None
 
 
 @dataclass(frozen=True)
@@ -1709,6 +1719,24 @@ def execute_pipeline(
             )
         )
 
+    # 7. Generate publishing metadata for every clip (best-effort, bounded).
+    #
+    # This runs after rendering and before the job is marked done, so the
+    # approval email and the publishing queue both see the final title and
+    # description. A failure here is converted into deterministic fallback
+    # metadata; it must never fail an otherwise complete job. When the feature
+    # is disabled the rendered clips are returned unchanged, so pre-Phase-7
+    # behaviour (and records) stay byte-for-byte compatible.
+    if metadata_enabled():
+        stage(STAGE_METADATA)
+        rendered = _attach_metadata(
+            rendered,
+            transcript.segments,
+            gemini_settings=gemini_settings,
+            gemini_client=gemini_client,
+            metadata_fn=deps.metadata,
+        )
+
     stage(STAGE_DONE)
     return PipelineResult(
         job_id=job_id,
@@ -1720,6 +1748,63 @@ def execute_pipeline(
         transcript_path=transcript_path,
         plan_path=plan_path,
     )
+
+
+def _attach_metadata(
+    rendered: list[RenderedClip],
+    segments: Any,
+    *,
+    gemini_settings: Any | None,
+    gemini_client: Any | None,
+    metadata_fn: Callable[..., ClipMetadata],
+) -> list[RenderedClip]:
+    """Attach validated metadata to every rendered clip, never raising.
+
+    The transcript window is passed as a plain string so the metadata service
+    has no dependency on the transcription layer. A custom hook that raises or
+    returns the wrong type is treated exactly like a Gemini failure.
+    """
+    enriched: list[RenderedClip] = []
+    for clip in rendered:
+        try:
+            context = build_clip_context(segments, clip.start, clip.end)
+            metadata = metadata_fn(
+                title=clip.title,
+                hook=clip.hook,
+                caption=clip.caption,
+                rationale=clip.rationale,
+                transcript=context,
+                start=clip.start,
+                end=clip.end,
+                settings=gemini_settings,
+                client=gemini_client,
+            )
+        except Exception as exc:  # noqa: BLE001 - metadata is best-effort
+            logger.warning(
+                "Metadata generation failed for clip %d: %s", clip.index, exc
+            )
+            metadata = fallback_metadata(
+                title=clip.title,
+                hook=clip.hook,
+                caption=clip.caption,
+                rationale=clip.rationale,
+                error=f"{type(exc).__name__}: {str(exc)[:300]}",
+            )
+        if not isinstance(metadata, ClipMetadata):
+            logger.warning(
+                "Metadata hook returned %s for clip %d; using fallback.",
+                type(metadata).__name__,
+                clip.index,
+            )
+            metadata = fallback_metadata(
+                title=clip.title,
+                hook=clip.hook,
+                caption=clip.caption,
+                rationale=clip.rationale,
+                error="The metadata hook returned an unexpected value.",
+            )
+        enriched.append(replace(clip, metadata=metadata))
+    return enriched
 
 
 def _source_size(info: MediaInfo) -> tuple[int, int] | None:
@@ -1859,30 +1944,47 @@ def run_job(
         stage=STAGE_DONE,
         error=None,
         artifacts_dir=str(result.artifacts_dir),
-        clips=[
-            {
-                "index": clip.index,
-                "start": clip.start,
-                "end": clip.end,
-                "title": clip.title,
-                "hook": clip.hook,
-                "rationale": clip.rationale,
-                "caption": clip.caption,
-                "output": str(clip.output_path),
-                "captions": str(clip.caption_path) if clip.caption_path else None,
-                "framing": clip.framing.to_dict() if clip.framing else None,
-                "crop": (
-                    clip.crop_geometry.to_dict() if clip.crop_geometry else None
-                ),
-            }
-            for clip in result.clips
-        ],
+        clips=[_clip_to_record(clip) for clip in result.clips],
     )
 
     # Phase 4: make the clips eligible for human review. Best-effort: a
     # delivery or configuration problem must never turn a completed job into a
     # failed one, and nothing is ever marked as emailed when it was not.
     _notify_approvals(store, record, notifier)
+    return record
+
+
+def _clip_to_record(clip: RenderedClip) -> dict[str, Any]:
+    """Serialize one rendered clip for the job record.
+
+    The publishing fields are only added when metadata generation ran. With
+    ``METADATA_ENABLED=false`` the record keeps exactly its pre-Phase-7 shape
+    (the planner title and the caption remain the effective values).
+    """
+    record: dict[str, Any] = {
+        "index": clip.index,
+        "start": clip.start,
+        "end": clip.end,
+        "title": clip.title,
+        "hook": clip.hook,
+        "rationale": clip.rationale,
+        "caption": clip.caption,
+        "output": str(clip.output_path),
+        "captions": str(clip.caption_path) if clip.caption_path else None,
+        "framing": clip.framing.to_dict() if clip.framing else None,
+        "crop": clip.crop_geometry.to_dict() if clip.crop_geometry else None,
+    }
+    if clip.metadata is not None:
+        record.update(
+            {
+                # ``title`` above stays the planner's title only when metadata
+                # is unavailable; the effective publishing title is this one.
+                "title": clip.metadata.title,
+                "description": clip.metadata.description,
+                "hashtags": list(clip.metadata.hashtags),
+                "metadata": clip.metadata.to_dict(),
+            }
+        )
     return record
 
 

@@ -164,6 +164,32 @@ def test_build_upload_request_maps_fields(tmp_path: Path) -> None:
     assert request.privacy_status == "private"
 
 
+def test_description_hashtags_are_not_duplicated_at_upload(tmp_path: Path) -> None:
+    item = _Item(
+        title="My Short",
+        description="Two sentences.\n\n#shorts #viral",
+        hashtags=("#shorts", "#viral"),
+        clip_index=0,
+        output_path=str(tmp_path / "clip.mp4"),
+    )
+    request = build_upload_request(item, config=UploadConfig())
+    assert request.description.count("#shorts") == 1
+    assert request.description.count("#viral") == 1
+
+
+def test_only_missing_description_hashtags_are_appended(tmp_path: Path) -> None:
+    item = _Item(
+        title="My Short",
+        description="Two sentences.\n\n#shorts",
+        hashtags=("#shorts", "#viral"),
+        clip_index=0,
+        output_path=str(tmp_path / "clip.mp4"),
+    )
+    request = build_upload_request(item, config=UploadConfig())
+    assert request.description.count("#shorts") == 1
+    assert request.description.endswith("#viral")
+
+
 def test_build_upload_request_falls_back_to_clip_index(tmp_path: Path) -> None:
     item = _Item(title="", description=None, hashtags=(), clip_index=3, output_path="x")
     request = build_upload_request(item, config=UploadConfig())

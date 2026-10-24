@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import socket
 import ssl
 import time
@@ -197,10 +198,23 @@ def _normalize_tags(hashtags: tuple[str, ...] | list[str]) -> tuple[str, ...]:
     return tuple(tags)
 
 
+def _description_has_hashtag(description: str, tag: str) -> bool:
+    """True when ``description`` already contains ``#tag`` as a whole word."""
+    bare = str(tag).strip().lstrip("#").strip()
+    if not bare:
+        return True
+    pattern = r"(?<![\w])#" + re.escape(bare) + r"(?![\w])"
+    return re.search(pattern, description or "", re.IGNORECASE) is not None
+
+
 def _compose_description(description: str | None, hashtags: tuple[str, ...]) -> str:
     base = (description or "").strip()
+    # A generated description already ends with its hashtags. Never append a
+    # second copy at upload time: that would turn a clean two-sentence
+    # description into a duplicated tag block.
+    missing = [tag for tag in hashtags if not _description_has_hashtag(base, tag)]
     tag_line = " ".join(
-        tag if tag.startswith("#") else f"#{tag}" for tag in hashtags
+        tag if tag.startswith("#") else f"#{tag}" for tag in missing
     )
     if tag_line:
         base = f"{base}\n\n{tag_line}".strip() if base else tag_line

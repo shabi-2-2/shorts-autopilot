@@ -447,6 +447,27 @@ def _clip_window(clip: dict[str, Any]) -> tuple[str, str, str]:
     return start, end, span
 
 
+def _clip_hashtags(clip: dict[str, Any]) -> str:
+    tags = clip.get("hashtags")
+    if not isinstance(tags, (list, tuple)):
+        return "(none)"
+    rendered = [
+        str(tag).strip() if str(tag).strip().startswith("#") else f"#{str(tag).strip()}"
+        for tag in tags
+        if str(tag).strip()
+    ]
+    return " ".join(rendered) if rendered else "(none)"
+
+
+def _clip_alternative_titles(clip: dict[str, Any]) -> str:
+    metadata = clip.get("metadata")
+    titles = metadata.get("alternative_titles") if isinstance(metadata, dict) else None
+    if not isinstance(titles, (list, tuple)):
+        return "(none)"
+    rendered = [str(title).strip() for title in titles if str(title).strip()]
+    return " | ".join(rendered) if rendered else "(none)"
+
+
 # --- Email content -------------------------------------------------------------
 
 
@@ -464,6 +485,9 @@ def build_review_email(
     hook = str(clip.get("hook") or "(none)")
     rationale = str(clip.get("rationale") or "(none)")
     caption = str(clip.get("caption") or "(none)")
+    description = str(clip.get("description") or caption or "(none)")
+    hashtags = _clip_hashtags(clip)
+    alternatives = _clip_alternative_titles(clip)
     source = str(getattr(job, "source_name", "") or "(unknown)")
     job_id = str(getattr(job, "id", "") or "")
     start, end, span = _clip_window(clip)
@@ -479,6 +503,9 @@ def build_review_email(
             f"Clip:      {index}",
             f"Window:    {start} - {end} ({span})",
             f"Title:     {title}",
+            f"Description: {description}",
+            f"Hashtags:  {hashtags}",
+            f"Alt titles: {alternatives}",
             f"Hook:      {hook}",
             f"Rationale: {rationale}",
             f"Caption:   {caption}",
@@ -497,6 +524,9 @@ def build_review_email(
         ("Clip", str(index)),
         ("Window", f"{start} - {end} ({span})"),
         ("Title", title),
+        ("Description", description),
+        ("Hashtags", hashtags),
+        ("Alternative titles", alternatives),
         ("Hook", hook),
         ("Rationale", rationale),
         ("Caption", caption),
@@ -747,6 +777,12 @@ def _metadata_html(clip: dict[str, Any] | None, job: Any) -> str:
         ("Clip", str(clip.get("index", "?"))),
         ("Window", f"{start} - {end} ({span})"),
         ("Title", str(clip.get("title") or "")),
+        (
+            "Description",
+            str(clip.get("description") or clip.get("caption") or ""),
+        ),
+        ("Hashtags", _clip_hashtags(clip)),
+        ("Alternative titles", _clip_alternative_titles(clip)),
         ("Hook", str(clip.get("hook") or "")),
         ("Rationale", str(clip.get("rationale") or "")),
         ("Caption", str(clip.get("caption") or "")),

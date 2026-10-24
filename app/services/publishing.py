@@ -336,7 +336,9 @@ def enqueue_approved_clip(
 
     resolved_title = title if title is not None else (clip.get("title") or "")
     resolved_description = (
-        description if description is not None else clip.get("caption")
+        description
+        if description is not None
+        else (clip.get("description") or clip.get("caption"))
     )
     resolved_tags = (
         normalize_hashtags(hashtags)

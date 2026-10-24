@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.services import approvals, gemini_client, youtube_auth, youtube_upload
+from app.services import approvals, gemini_client, metadata, youtube_auth, youtube_upload
 
 
 @pytest.fixture(autouse=True)
@@ -41,6 +41,17 @@ def _gemini_retry_is_single_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.setenv(gemini_client.ENV_MAX_ATTEMPTS, "1")
     monkeypatch.setattr(gemini_client, "_sleep", lambda _seconds: None)
+
+
+@pytest.fixture(autouse=True)
+def _metadata_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the Phase 7 Gemini metadata call out of unrelated tests.
+
+    The real generator is opt-in here so the existing suite remains
+    network-free (and its clip records keep their pre-Phase-7 shape). Metadata
+    tests enable it explicitly with ``monkeypatch.setenv``.
+    """
+    monkeypatch.setenv(metadata.ENV_METADATA_ENABLED, "false")
 
 
 @pytest.fixture(autouse=True)

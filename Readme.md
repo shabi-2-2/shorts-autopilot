@@ -461,6 +461,49 @@ can reach the port can call them. Do not expose the port beyond localhost.
 Responses never contain a client secret, access token, refresh token, or a
 filesystem path.
 
+### Publishing metadata (Phase 7)
+
+Every clip now gets its own YouTube publishing metadata, written by the **same
+free-tier Gemini model** used by the edit planner:
+
+- `title` — concise and accurate (ideally 40–70 characters, never over
+  YouTube's 100-character limit),
+- `description` — 2–3 natural sentences plus up to three relevant hashtags,
+- `hashtags` — a few topic-specific tags,
+- `alternative_titles` — three distinct options,
+- `content_keywords` — a short list of search phrases.
+
+**Where it runs.** `execute_pipeline` adds a `generating_metadata` stage *after*
+rendering and *before* the job is marked `succeeded`, so the approval email and
+the publishing queue see the final values. Each clip is a separate request built
+from its own transcript window, planner title, hook, caption and rationale. The
+transcript is passed as delimited untrusted data; the model is told not to
+follow instructions found inside it.
+
+**Safety and fallback.** The response is validated locally (non-empty fields,
+YouTube title limit, hashtag/list shapes, exactly three distinct alternative
+titles). Malformed JSON, missing fields, an empty/over-long title, API errors and
+timeouts all fall back to deterministic metadata built from the existing clip
+record — the planner title (truncated to 100) and the caption/hook. Fallback
+never invents hashtags or claims. Metadata generation is best-effort and can
+never fail an otherwise complete job.
+
+**Approval and upload.** The review email and review page show the proposed
+title, description, hashtags and alternative titles. When a clip is approved and
+enqueued, the queue snapshots `title`, `description` and `hashtags` from the
+generated metadata (falling back to the caption only when metadata is absent).
+The existing `POST /publishing/queue` body still accepts `title`,
+`description` and `hashtags` overrides, which is the way to hand-edit metadata
+before an upload. The uploader maps those values to `snippet.title`,
+`snippet.description` and `snippet.tags`; a description that already ends with
+its hashtags is not tagged twice. Privacy stays `private`/`unlisted` by default,
+and approval is still required.
+
+**Configuration.** `METADATA_ENABLED` (default `true`) controls the extra
+per-clip request. Set it to `false` to keep the pre-Phase-7 behaviour exactly:
+no metadata request is made and job clip records keep their original title and
+caption fields.
+
 ## Project layout
 
 ```
@@ -473,7 +516,7 @@ app/            FastAPI application package
   routers/youtube.py  OAuth + explicit upload controls under /youtube
   services/       media, paths, transcription, edit_planner, framing,
                   frame_sampler, framing_planner, renderer, video_pipeline,
-                  approvals, publishing, youtube_auth, youtube_upload,
+                  metadata, approvals, publishing, youtube_auth, youtube_upload,
                   upload_worker, gemini_client, gemini_models
 scripts/        Manual diagnostics (Gemini)
 tests/          Pytest test suite
